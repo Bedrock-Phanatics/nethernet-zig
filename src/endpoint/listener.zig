@@ -767,6 +767,15 @@ pub const Listener = struct {
             });
         }
 
+        // Garbage is turned away before it holds a slot or spends the shared budget that plausible offers need.
+        if (!signal_protocol.plausibleDescription(body)) {
+            self.trace("POST HTTP 400 (implausible offer)", .{});
+            return self.refuse(.malformed, &request, response_state, "", .{
+                .status = .bad_request,
+                .keep_alive = false,
+            });
+        }
+
         if (self.options.trace) {
             const offer_summary = summarizeSdp(body);
             self.trace("offer bytes={d}, identity={s}, candidates={d} (host={d}, srflx={d}, relay={d}, other={d})", .{
@@ -804,14 +813,6 @@ pub const Listener = struct {
         }
         defer self.releaseNegotiation(stream.socket.address);
 
-        // Garbage is turned away before it can spend the shared budget that plausible offers need.
-        if (!signal_protocol.plausibleDescription(body)) {
-            self.trace("POST HTTP 400 (implausible offer)", .{});
-            return self.refuse(.malformed, &request, response_state, "", .{
-                .status = .bad_request,
-                .keep_alive = false,
-            });
-        }
         if (!self.takeSharedJoin()) {
             self.trace("POST HTTP 503 (join rate)", .{});
             return self.refuse(.rate, &request, response_state, "", .{
@@ -1168,8 +1169,11 @@ test "HTTP capacity exhaustion returns 503 and releases reservations" {
         defer stream.close(io);
         var write_buffer: [256]u8 = undefined;
         var writer = stream.writer(io, &write_buffer);
-        try writer.interface.writeAll(
-            "POST /v1/join/1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/sdp\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+        const offer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
+            "a=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\na=fingerprint:sha-256 00:11\r\n";
+        try writer.interface.print(
+            "POST /v1/join/1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/sdp\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ offer.len, offer },
         );
         try writer.interface.flush();
         var read_buffer: [256]u8 = undefined;
