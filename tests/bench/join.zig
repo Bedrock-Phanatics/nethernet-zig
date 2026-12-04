@@ -7,7 +7,8 @@ const nethernet = @import("nethernet");
 const joins = 40;
 const flooders = 4;
 const stallers = 8;
-const flood_interval_ms = 10;
+/// Sleeps are coarse on Windows, so each flooder pauses 16 ms after every batch, about 1500 requests a second.
+const flood_batch = 24;
 
 const Flood = struct {
     io: std.Io,
@@ -16,8 +17,9 @@ const Flood = struct {
     requests: std.atomic.Value(u64) = .init(0),
 
     fn junk(self: *Flood) void {
-        while (!self.stop.load(.monotonic)) {
-            self.io.sleep(.fromMilliseconds(flood_interval_ms), .awake) catch return;
+        var sent: usize = 0;
+        while (!self.stop.load(.monotonic)) : (sent += 1) {
+            if (sent % flood_batch == 0) self.io.sleep(.fromMilliseconds(16), .awake) catch return;
             const stream = self.address.connect(self.io, .{ .mode = .stream }) catch continue;
             defer stream.close(self.io);
             var write_buffer: [256]u8 = undefined;
