@@ -179,8 +179,23 @@ test "the shared join budget turns plausible offers away with 503 and garbage ne
     defer listener.destroy();
     const address = listener.server.socket.address;
 
+    // A client can read the response before the worker counts it, so wait for the counts to settle.
+    const Settle = struct {
+        fn until(io_: std.Io, server: *Listener, count: u64, reasons: []const nethernet.EndpointListenerRejection) !nethernet.EndpointListenerMetrics {
+            const started = std.Io.Clock.awake.now(io_);
+            while (true) {
+                const metrics = server.metrics();
+                var total: u64 = 0;
+                for (reasons) |reason| total += metrics.rejections.get(reason);
+                if (total >= count) return metrics;
+                if (elapsedMs(started, io_) > 10_000) return error.Timeout;
+                try std.Io.sleep(io_, .fromMilliseconds(5), .awake);
+            }
+        }
+    };
+
     Flood.junk(io, address, 6);
-    var metrics = listener.metrics();
+    var metrics = try Settle.until(io, listener, 6, &.{.malformed});
     try std.testing.expectEqual(@as(u64, 6), metrics.rejections.get(.malformed));
     try std.testing.expectEqual(@as(u64, 0), metrics.rejections.get(.rate));
 
@@ -188,7 +203,7 @@ test "the shared join budget turns plausible offers away with 503 and garbage ne
     const plausible = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
         "a=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\na=fingerprint:sha-256 00:11\r\n";
     for (0..6) |_| Flood.post(io, address, plausible);
-    metrics = listener.metrics();
+    metrics = try Settle.until(io, listener, 6, &.{ .rate, .identity });
     try std.testing.expect(metrics.rejections.get(.rate) >= 3);
     try std.testing.expect(metrics.rejections.get(.identity) >= 2);
     try std.testing.expectEqual(@as(u64, 6), metrics.rejections.get(.rate) + metrics.rejections.get(.identity));
