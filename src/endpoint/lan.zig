@@ -563,8 +563,10 @@ test "LAN offers are capped per source address and verified before a peer exists
         .maximum_offers_per_second = 0,
     });
     defer strict.destroy();
+    // The refusal is reported to the sender, so this one sits where a loopback socket can reach it.
+    discovery.servers.putAssumeCapacity(5, .{ .endpoint = discovery.socket.address, .last_seen = now });
     const peers = conn.Connection.processStats().live_peers;
-    try strict.handle(.{ .kind = Signal.offer, .connection_id = 9, .network_id = &names[3], .data = offer });
+    try strict.handle(.{ .kind = Signal.offer, .connection_id = 9, .network_id = "5", .data = offer });
     try std.testing.expectEqual(peers, conn.Connection.processStats().live_peers);
     try std.testing.expectEqual(@as(u64, 1), strict.rejectedNegotiations());
 }
