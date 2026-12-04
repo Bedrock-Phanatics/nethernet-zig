@@ -48,6 +48,11 @@ pub const RateLimit = struct {
         self.tokens -= needed;
         return true;
     }
+
+    /// Gives back a token `take` handed out, for work that turned out legitimate.
+    pub fn give(self: *RateLimit) void {
+        self.tokens = @min(self.tokens +| 1, self.rate);
+    }
 };
 
 /// A token bucket per host, grouped like `sameHost`, in a fixed table. A bucket that refilled says nothing

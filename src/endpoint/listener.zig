@@ -48,7 +48,7 @@ pub const Options = struct {
     join_burst_per_address: u32 = 16,
     /// Plausible offers whose identity is checked per second across every address, 0 is unlimited. Identity
     /// checks and native peers take CPU that established players share. Malformed requests and those an
-    /// address's own limits refuse never spend it.
+    /// address's own limits refuse never spend it, and a join that reaches `accept` gives its token back.
     maximum_joins_per_second: u32 = 128,
     /// Bounds the whole join, from the request to an established connection.
     request_timeout_ms: u32 = 20000,
@@ -368,13 +368,13 @@ pub const Listener = struct {
         return self.join_rates.take(address, rate, self.options.join_burst_per_address, 1, std.Io.Clock.awake.now(self.io));
     }
 
-    /// A join that reached `accept` gives its token back, so the rate only holds back joins that fail, and many
-    /// players reconnecting from one shared address are bounded by the negotiation caps alone.
-    fn refundAddressJoin(self: *Listener, address: std.Io.net.IpAddress) void {
-        if (self.addressJoinRate(address) == null) return;
+    /// A join that reached `accept` gives its tokens back, so the rates only hold back joins that fail. One that
+    /// succeeds held a negotiation slot throughout, so the negotiation caps already bound how fast those come.
+    fn refundJoin(self: *Listener, address: std.Io.net.IpAddress) void {
         self.accept_mutex.lockUncancelable(self.io);
         defer self.accept_mutex.unlock(self.io);
-        self.join_rates.give(address, self.options.join_burst_per_address, 1);
+        self.joins.give();
+        if (self.addressJoinRate(address) != null) self.join_rates.give(address, self.options.join_burst_per_address, 1);
     }
 
     fn takeSharedJoin(self: *Listener) bool {
@@ -996,7 +996,7 @@ pub const Listener = struct {
         transferred = true;
         accept_reserved = false;
         _ = self.accepted_count.fetchAdd(1, .monotonic);
-        self.refundAddressJoin(stream.socket.address);
+        self.refundJoin(stream.socket.address);
         if (self.options.wakeup) |wakeup| wakeup.signal(self.io);
         self.trace("both data channels open; connection accepted", .{});
     }
@@ -1230,10 +1230,12 @@ test "join rates are kept per address and lifted with the per-address caps" {
     try std.testing.expect(listener.takeSharedJoin());
     try std.testing.expect(!listener.takeSharedJoin());
 
-    // A join that completed gives its token back.
-    listener.refundAddressJoin(flooding);
+    // A join that completed gives its tokens back.
+    listener.refundJoin(flooding);
     try std.testing.expect(listener.takeAddressJoin(flooding));
     try std.testing.expect(!listener.takeAddressJoin(flooding));
+    try std.testing.expect(listener.takeSharedJoin());
+    try std.testing.expect(!listener.takeSharedJoin());
 
     // Behind a proxy every join shares one address, so lifting the per-address caps lifts this too.
     listener.options.maximum_negotiations_per_address = null;

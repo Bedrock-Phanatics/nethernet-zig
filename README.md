@@ -89,8 +89,8 @@ description, refused with 400, before it takes a slot. Joins that fail fast, suc
 a slot for long, so an address may also have only `maximum_joins_per_second_per_address` (4) offers a second checked
 once a burst of `join_burst_per_address` (16) is spent, refused with 429 and lifted along with
 `maximum_negotiations_per_address`, and all addresses share `maximum_joins_per_second` (128) checks, refused with 503.
-A join that reaches `accept` gives its address token back, so players behind one carrier NAT reconnecting at once are
-only bounded by the negotiation caps. An offer has to pass its identity check before the answer is signed or a native
+A join that reaches `accept` gives both tokens back, so players behind one carrier NAT or a proxy reconnecting at once
+are only bounded by the negotiation caps. An offer has to pass its identity check before the answer is signed or a native
 peer is created. `listener.metrics()` returns
 totals and current counts, with rejections by `EndpointListenerRejection` reason, and is cheap enough to sample often.
 
