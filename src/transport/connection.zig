@@ -4,7 +4,8 @@ const auth = @import("../auth/sdp.zig");
 const jwt = @import("../auth/token.zig");
 const trace = @import("../internal/trace.zig");
 const wake = @import("../internal/wakeup.zig");
-const Signal = @import("../protocol/signal.zig").Signal;
+const signal_protocol = @import("../protocol/signal.zig");
+const Signal = signal_protocol.Signal;
 const advertise = @import("advertise.zig");
 const framing = @import("framing.zig");
 const native = @import("peer.zig");
@@ -220,8 +221,8 @@ pub const RemoteIdentity = struct {
     issuer_verified: bool,
 };
 
-/// Checks the identity a remote description carries. A listener runs this on an offer first, so one it
-/// refuses never costs a native peer.
+/// Checks that a remote description is plausible and the identity it carries. A listener runs this on an
+/// offer first, so one it refuses never costs a native peer.
 pub fn verifyRemoteIdentity(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -229,6 +230,7 @@ pub fn verifyRemoteIdentity(
     role: Role,
     sdp: []const u8,
 ) !RemoteIdentity {
+    if (!signal_protocol.plausibleDescription(sdp)) return error.MalformedSignal;
     const verifier = verifierForRole(options, role);
     const key = auth.verify(
         allocator,
@@ -302,12 +304,43 @@ pub const Event = union(enum) {
     message: Message,
 };
 
+/// Large enough that only many connections at once in the middle of large messages reach it.
+pub const default_reassembly_budget = 1024 * 1024 * 1024;
+var reassembly_bytes: std.atomic.Value(usize) = .init(0);
+var reassembly_budget: std.atomic.Value(usize) = .init(default_reassembly_budget);
+
+fn reserveReassembly(bytes: usize) bool {
+    const budget = reassembly_budget.load(.monotonic);
+    var current = reassembly_bytes.load(.monotonic);
+    while (bytes <= budget -| current) {
+        current = reassembly_bytes.cmpxchgWeak(current, current + bytes, .monotonic, .monotonic) orelse return true;
+    }
+    return false;
+}
+
+fn releaseReassembly(bytes: usize) void {
+    _ = reassembly_bytes.fetchSub(bytes, .monotonic);
+}
+
+pub const ProcessStats = struct {
+    live_peers: usize,
+    dropped_unreliable_packets: u64,
+    receive_pauses: u64,
+    spill_overflows: u64,
+    /// Memory every connection holds for messages that arrived only in part.
+    reassembly_bytes: usize,
+    /// Messages a connection gave up on because `setReassemblyBudget` was reached.
+    reassembly_budget_failures: u64,
+};
+var reassembly_budget_failures: std.atomic.Value(u64) = .init(0);
+
 const Assembly = struct {
     buffer: std.ArrayList(u8) = .empty,
     decoder: framing.Reassembler,
     started: ?std.Io.Timestamp = null,
 
     fn clear(self: *Assembly, allocator: std.mem.Allocator) void {
+        releaseReassembly(self.buffer.capacity);
         self.buffer.deinit(allocator);
         self.* = .{ .decoder = framing.Reassembler.init(&.{}, self.decoder.reliability) };
     }
@@ -340,7 +373,15 @@ const Assembly = struct {
         if (needed > self.buffer.capacity) {
             const growth = self.buffer.capacity +| @max(self.buffer.capacity, 1024);
             const capacity = @min(limit, @max(needed, growth));
-            try self.buffer.ensureTotalCapacityPrecise(allocator, capacity);
+            const added = capacity - self.buffer.capacity;
+            if (!reserveReassembly(added)) {
+                _ = reassembly_budget_failures.fetchAdd(1, .monotonic);
+                return error.ReassemblyBudgetExceeded;
+            }
+            self.buffer.ensureTotalCapacityPrecise(allocator, capacity) catch |err| {
+                releaseReassembly(added);
+                return err;
+            };
         }
 
         self.decoder.storage = self.buffer.allocatedSlice();
@@ -396,6 +437,25 @@ pub const Connection = struct {
     sent_messages: u64 = 0,
     received_bytes: u64 = 0,
     sent_bytes: u64 = 0,
+
+    /// Caps what every connection in the process may hold for partly received messages together, so many peers
+    /// each sending most of a `maximum_message_size` message can't exhaust memory. A connection whose next
+    /// fragment would pass it fails with `error.ReassemblyBudgetExceeded`. Null lifts it.
+    pub fn setReassemblyBudget(bytes: ?usize) void {
+        reassembly_budget.store(bytes orelse std.math.maxInt(usize), .monotonic);
+    }
+
+    pub fn processStats() ProcessStats {
+        const transport = native.Peer.processStats();
+        return .{
+            .live_peers = transport.live_peers,
+            .dropped_unreliable_packets = transport.dropped_unreliable_packets,
+            .receive_pauses = transport.receive_pauses,
+            .spill_overflows = transport.spill_overflows,
+            .reassembly_bytes = reassembly_bytes.load(.monotonic),
+            .reassembly_budget_failures = reassembly_budget_failures.load(.monotonic),
+        };
+    }
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -637,9 +697,15 @@ pub const Connection = struct {
         const is_answer = std.mem.eql(u8, signal.kind, Signal.answer);
         const is_candidate = std.mem.eql(u8, signal.kind, Signal.candidate);
 
-        if (!is_offer and !is_answer and !is_candidate) {
+        if ((!is_offer and !is_answer and !is_candidate) or
+            (is_offer and self.role != .server) or
+            (is_answer and self.role != .client))
+        {
             return error.UnexpectedSignal;
         }
+        // The first description wins. A retransmitted or replayed one changes nothing, rather than failing a
+        // connection that is already negotiating.
+        if (!is_candidate and self.remote_description_set) return;
 
         if (signal.data.len > native.maximum_signal_size) return error.MessageTooLarge;
         if (is_candidate and !namesIpAddress(signal.data)) return;
@@ -658,11 +724,6 @@ pub const Connection = struct {
         defer self.allocator.free(terminated);
 
         if (is_candidate) return self.peer.remoteCandidate(terminated);
-        if ((is_offer and self.role != .server) or
-            (is_answer and self.role != .client))
-        {
-            return error.UnexpectedSignal;
-        }
 
         if (self.options.trace) native.traceSdp("remote signed", signal.data);
 
@@ -930,7 +991,7 @@ fn assemblyAllocationScenario(allocator: std.mem.Allocator) !void {
     var assembly = Assembly{
         .decoder = framing.Reassembler.init(&.{}, .reliable),
     };
-    defer assembly.buffer.deinit(allocator);
+    defer assembly.clear(allocator);
 
     const frame = [_]u8{1} ++ @as([1024]u8, @splat(42));
     _ = try assembly.push(allocator, std.testing.io, &frame, 4096);
@@ -953,10 +1014,35 @@ test "reassembly growth and every allocation failure preserve ownership" {
     );
 }
 
+test "reassembly across connections stays within the process budget" {
+    const allocator = std.testing.allocator;
+    const before = Connection.processStats().reassembly_bytes;
+    Connection.setReassemblyBudget(before + 4096);
+    defer Connection.setReassemblyBudget(default_reassembly_budget);
+
+    var first: Assembly = .{ .decoder = framing.Reassembler.init(&.{}, .reliable) };
+    defer first.clear(allocator);
+    var second: Assembly = .{ .decoder = framing.Reassembler.init(&.{}, .reliable) };
+    defer second.clear(allocator);
+
+    const fragment = [_]u8{1} ++ @as([3000]u8, @splat(7));
+    try std.testing.expectEqual(null, try first.push(allocator, std.testing.io, &fragment, 1 << 20));
+    try std.testing.expectEqual(before + 3000, Connection.processStats().reassembly_bytes);
+    const failures = Connection.processStats().reassembly_budget_failures;
+    try std.testing.expectError(error.ReassemblyBudgetExceeded, second.push(allocator, std.testing.io, &fragment, 1 << 20));
+    try std.testing.expectEqual(failures + 1, Connection.processStats().reassembly_budget_failures);
+
+    // What a finished or dropped message held goes back to the budget.
+    first.clear(allocator);
+    try std.testing.expectEqual(before, Connection.processStats().reassembly_bytes);
+    try std.testing.expectEqual(null, try second.push(allocator, std.testing.io, &fragment, 1 << 20));
+}
+
 test "an offer's identity is checked without a connection" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    const sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:a\r\na=ice-pwd:b\r\na=fingerprint:sha-256 AA\r\n";
+    try std.testing.expectError(error.MalformedSignal, verifyRemoteIdentity(allocator, io, .{ .allow_anonymous = true }, .server, "v=0\r\n"));
     try std.testing.expectError(error.IdentityNotAllowed, verifyRemoteIdentity(allocator, io, .{}, .server, sdp));
     const anonymous = try verifyRemoteIdentity(allocator, io, .{ .allow_anonymous = true }, .server, sdp);
     try std.testing.expect(anonymous.key == null and !anonymous.issuer_verified);
@@ -1238,13 +1324,14 @@ test "single-fragment assembly borrows poll storage without allocation" {
     var assembly = Assembly{
         .decoder = framing.Reassembler.init(&.{}, .reliable),
     };
-    defer assembly.buffer.deinit(std.testing.allocator);
+    defer assembly.clear(std.testing.allocator);
 
     const fragment = [_]u8{ 0, 1, 2, 3 };
     const message = (try assembly.push(std.testing.allocator, std.testing.io, &fragment, 3)).?;
     try std.testing.expectEqual(@intFromPtr(fragment[1..].ptr), @intFromPtr(message.ptr));
     try std.testing.expectEqual(@as(usize, 0), assembly.buffer.capacity);
 
+    try std.testing.expect(reserveReassembly(framing.maximum_segment_payload + 1));
     try assembly.buffer.ensureTotalCapacityPrecise(std.testing.allocator, framing.maximum_segment_payload + 1);
     assembly.decoder.storage = assembly.buffer.allocatedSlice();
     const next = (try assembly.push(std.testing.allocator, std.testing.io, &fragment, 3)).?;
@@ -1649,7 +1736,7 @@ fn signedOffer(
 
     return auth.add(
         allocator,
-        "v=0\r\na=fingerprint:sha-256 00:11\r\n" ++
+        "v=0\r\na=fingerprint:sha-256 00:11\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\n" ++
             "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
         .{ .key = key, .token = token },
     );
@@ -1663,7 +1750,7 @@ test "an application verifier cannot be bypassed by the remote identity" {
     const offer = try signedOffer(allocator, io, key);
     defer allocator.free(offer);
 
-    const unsigned = "v=0\r\na=fingerprint:sha-256 00:11\r\n" ++
+    const unsigned = "v=0\r\na=fingerprint:sha-256 00:11\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\n" ++
         "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
 
     const Verifiers = struct {

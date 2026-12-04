@@ -269,16 +269,21 @@ test "HTTP reports identity rejection and peer creation failures" {
     const io = std.testing.io;
     const address = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0");
 
-    for ([_]struct { options: nethernet.EndpointListenerOptions, status: []const u8 }{
-        .{ .options = .{ .connection = .{ .verify_client = .{ .verify = struct {
-            fn reject(_: ?*anyopaque, _: []const u8) !?nethernet.sdp_identity.Key {
-                return null;
-            }
-        }.reject } } }, .status = "403" },
+    const plausible = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
+        "a=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\na=fingerprint:sha-256 00:11\r\n";
+    const strict: nethernet.EndpointListenerOptions = .{ .connection = .{ .verify_client = .{ .verify = struct {
+        fn reject(_: ?*anyopaque, _: []const u8) !?nethernet.sdp_identity.Key {
+            return null;
+        }
+    }.reject } } };
+    for ([_]struct { options: nethernet.EndpointListenerOptions, body: []const u8, status: []const u8 }{
+        // An implausible offer is refused before its identity is looked at.
+        .{ .options = strict, .body = "nope", .status = "400" },
+        .{ .options = strict, .body = plausible, .status = "403" },
         .{ .options = .{ .connection = .{
             .allow_anonymous = true,
             .native = .{ .port_range_begin = 30000 },
-        } }, .status = "500" },
+        } }, .body = plausible, .status = "500" },
     }) |case| {
         const listener = try Listener.listen(allocator, io, address, case.options);
         defer listener.destroy();
@@ -287,8 +292,9 @@ test "HTTP reports identity rejection and peer creation failures" {
 
         var write_buffer: [512]u8 = undefined;
         var writer = stream.writer(io, &write_buffer);
-        try writer.interface.writeAll(
-            "POST /v1/join/1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/sdp\r\nContent-Length: 4\r\n\r\nnope",
+        try writer.interface.print(
+            "POST /v1/join/1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/sdp\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ case.body.len, case.body },
         );
         try writer.interface.flush();
 

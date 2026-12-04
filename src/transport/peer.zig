@@ -137,6 +137,20 @@ pub const CallbackStats = struct {
     queue_high_water_entries: usize,
 };
 
+/// Totals across every peer in the process, for hosts that watch pressure without walking connections.
+pub const ProcessStats = struct {
+    /// Peers created and not yet destroyed, each holding native ICE, DTLS and SCTP state.
+    live_peers: usize,
+    dropped_unreliable_packets: u64,
+    receive_pauses: u64,
+    spill_overflows: u64,
+};
+
+var live_peers: std.atomic.Value(usize) = .init(0);
+var dropped_unreliable_total: std.atomic.Value(u64) = .init(0);
+var receive_pauses_total: std.atomic.Value(u64) = .init(0);
+var spill_overflows_total: std.atomic.Value(u64) = .init(0);
+
 pub const State = enum(u8) {
     new,
     connecting,
@@ -250,6 +264,15 @@ pub const Peer = struct {
         /// Negative sends every acknowledgement at once.
         delayed_ack_ms: i32 = 0,
     };
+
+    pub fn processStats() ProcessStats {
+        return .{
+            .live_peers = live_peers.load(.monotonic),
+            .dropped_unreliable_packets = dropped_unreliable_total.load(.monotonic),
+            .receive_pauses = receive_pauses_total.load(.monotonic),
+            .spill_overflows = spill_overflows_total.load(.monotonic),
+        };
+    }
 
     /// Zero keeps libdatachannel's default. Applies process wide to peers created afterwards.
     pub fn setSctpTimers(timers: SctpTimers) !void {
@@ -384,6 +407,7 @@ pub const Peer = struct {
         try check(c.rtcSetLocalCandidateCallback(self.id, onCandidate));
         try check(c.rtcSetDataChannelCallback(self.id, onChannel));
 
+        _ = live_peers.fetchAdd(1, .monotonic);
         return self;
     }
 
@@ -502,6 +526,7 @@ pub const Peer = struct {
     pub fn destroy(self: *Peer) void {
         self.close();
 
+        _ = live_peers.fetchSub(1, .monotonic);
         const allocator = self.allocator;
         freeLazy(allocator, self.queue.bytes);
         allocator.free(self.queue.entries);
@@ -1183,6 +1208,7 @@ pub const Peer = struct {
                 self.options.unreliable_reserve_entries,
             ) catch {
                 self.dropped_unreliable_packets +|= 1;
+                _ = dropped_unreliable_total.fetchAdd(1, .monotonic);
             };
         } else if (self.pushLocked(tag, data)) {
             if (tag < 3) self.queued_signals += 1;
@@ -1191,6 +1217,7 @@ pub const Peer = struct {
         } else if (tag >= 3 and self.spill != null) {
             // Nothing after this is taken, so what's queued is still an unbroken prefix worth reading.
             self.spill_overflows +|= 1;
+            _ = spill_overflows_total.fetchAdd(1, .monotonic);
             self.state = .failed;
             self.drain_queued_on_close = true;
         } else {
@@ -1236,6 +1263,7 @@ pub const Peer = struct {
                 self.queue.entries.len - self.queue.count >= 2)) return;
         self.receive_paused = true;
         self.receive_pauses +|= 1;
+        _ = receive_pauses_total.fetchAdd(1, .monotonic);
         _ = c.rtcSetSctpReceivePaused(self.id, true);
     }
 

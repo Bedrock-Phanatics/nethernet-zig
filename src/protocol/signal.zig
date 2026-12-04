@@ -56,6 +56,32 @@ pub const Signal = struct {
     }
 };
 
+/// Whether an offer or answer has what any WebRTC data channel description carries, checked before
+/// anything costly such as a native peer is spent on it.
+pub fn plausibleDescription(sdp: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, sdp, '\n');
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, lines.first(), "\r"), "v=0")) return false;
+    var seen: packed struct { media: bool = false, ufrag: bool = false, pwd: bool = false, fingerprint: bool = false } = .{};
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "m=application ")) seen.media = true;
+        if (std.mem.startsWith(u8, line, "a=ice-ufrag:")) seen.ufrag = true;
+        if (std.mem.startsWith(u8, line, "a=ice-pwd:")) seen.pwd = true;
+        if (std.mem.startsWith(u8, line, "a=fingerprint:")) seen.fingerprint = true;
+    }
+    return seen.media and seen.ufrag and seen.pwd and seen.fingerprint;
+}
+
+test "descriptions must look like a data channel offer or answer" {
+    const valid = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
+        "a=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\na=fingerprint:sha-256 AA:BB\r\n";
+    try std.testing.expect(plausibleDescription(valid));
+    try std.testing.expect(plausibleDescription(valid[0 .. valid.len - 2]));
+    try std.testing.expect(!plausibleDescription(""));
+    try std.testing.expect(!plausibleDescription("v=0\r\nnot an offer\r\n"));
+    try std.testing.expect(!plausibleDescription("x" ++ valid));
+    try std.testing.expect(!plausibleDescription(valid[0..std.mem.indexOf(u8, valid, "a=fingerprint").?]));
+}
+
 pub fn parseErrorCode(data: []const u8) error{MalformedSignal}!i32 {
     return std.fmt.parseInt(i32, decimalPrefix(data, true), 10) catch
         error.MalformedSignal;

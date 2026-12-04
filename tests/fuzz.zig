@@ -14,6 +14,7 @@ pub fn exercise(input: []u8) void {
     const codec = discovery.Codec.init();
     _ = codec.decode(input, &scratch) catch {};
     _ = Signal.parse(input) catch {};
+    _ = core.signal.plausibleDescription(input);
     _ = std.http.Server.Request.Head.parse(input) catch {};
     _ = ServerData.decode(input) catch {};
     var decoder = framing.Reassembler.init(&scratch, .reliable);
