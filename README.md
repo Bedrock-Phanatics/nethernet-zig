@@ -84,13 +84,14 @@ vanilla client reads a last message such as a disconnect before it sees the clos
 IPv6 clients count per /64 and loopback is exempt. Forwarding headers aren't trusted, so behind a remote
 reverse proxy every client shares its address and these caps should be lifted.
 
- `request_read_timeout_ms` bounds how long a request may take to arrive. Joins that fail fast, such as one with a
-bad identity, never hold a slot for long, so an address may also start only `maximum_joins_per_second_per_address`
-(4) joins a second once a burst of `join_burst_per_address` (16) is spent, refused with 429, and lifted along with
-`maximum_negotiations_per_address`. A join that reaches `accept` gives its token back, so players behind one carrier
-NAT reconnecting at once are only bounded by the negotiation caps. An offer has to look like a data channel description, refused with 400, before
-it spends one of the `maximum_joins_per_second` (128) identity checks all addresses share, refused with 503, and it
-has to pass that check before the answer is signed or a native peer is created. `listener.metrics()` returns
+ `request_read_timeout_ms` bounds how long a request may take to arrive. An offer has to look like a data channel
+description, refused with 400, before it takes a slot. Joins that fail fast, such as one with a bad identity, never hold
+a slot for long, so an address may also have only `maximum_joins_per_second_per_address` (4) offers a second checked
+once a burst of `join_burst_per_address` (16) is spent, refused with 429 and lifted along with
+`maximum_negotiations_per_address`, and all addresses share `maximum_joins_per_second` (128) checks, refused with 503.
+A join that reaches `accept` gives its address token back, so players behind one carrier NAT reconnecting at once are
+only bounded by the negotiation caps. An offer has to pass its identity check before the answer is signed or a native
+peer is created. `listener.metrics()` returns
 totals and current counts, with rejections by `EndpointListenerRejection` reason, and is cheap enough to sample often.
 
 `LanListener` accepts at most `maximum_offers_per_second` new offers and, since senders choose their network IDs,

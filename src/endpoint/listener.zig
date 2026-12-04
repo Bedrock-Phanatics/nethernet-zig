@@ -38,9 +38,9 @@ pub const Options = struct {
     maximum_connections_per_address: ?usize = 8,
     maximum_http_workers: usize = 32,
     maximum_pending_accepts: usize = 64,
-    /// Joins one address may start per second once `join_burst_per_address` is spent, counted like
-    /// `maximum_negotiations_per_address`. Joins that fail fast, such as a bad identity, never hold a
-    /// negotiation slot for long, so this is what stops one address from keeping the verifier busy. A join that
+    /// Plausible offers from one address whose identity is checked per second once `join_burst_per_address` is
+    /// spent, counted like `maximum_negotiations_per_address`. Joins that fail fast, such as a bad identity, never
+    /// hold a negotiation slot for long, so this is what stops one address from keeping the verifier busy. A join that
     /// reaches `accept` gives its token back, so players sharing an address are bounded by the negotiation caps
     /// alone. Unlimited when null, and lifted with `maximum_negotiations_per_address`, since behind a proxy every
     /// join shares one.
@@ -743,16 +743,6 @@ pub const Listener = struct {
             });
         }
 
-        // Before the body is read, so a refused join costs as little as possible.
-        if (!self.takeAddressJoin(stream.socket.address)) {
-            self.trace("POST HTTP 429 (address join rate)", .{});
-            return self.refuse(.address_rate, &request, response_state, "", .{
-                .status = .too_many_requests,
-                .keep_alive = false,
-                .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
-            });
-        }
-
         var transfer: [4096]u8 = undefined;
         const body_reader = try request.readerExpectContinue(&transfer);
 
@@ -828,6 +818,15 @@ pub const Listener = struct {
         }
         defer self.releaseNegotiation(stream.socket.address);
 
+        // Only offers about to be verified spend these, so a join turned away for capacity can retry.
+        if (!self.takeAddressJoin(stream.socket.address)) {
+            self.trace("POST HTTP 429 (address join rate)", .{});
+            return self.refuse(.address_rate, &request, response_state, "", .{
+                .status = .too_many_requests,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
+            });
+        }
         if (!self.takeSharedJoin()) {
             self.trace("POST HTTP 503 (join rate)", .{});
             return self.refuse(.rate, &request, response_state, "", .{
