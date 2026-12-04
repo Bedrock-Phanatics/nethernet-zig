@@ -84,10 +84,25 @@ vanilla client reads a last message such as a disconnect before it sees the clos
 IPv6 clients count per /64 and loopback is exempt. Forwarding headers aren't trusted, so behind a remote
 reverse proxy every client shares its address and these caps should be lifted.
 
- `request_read_timeout_ms` bounds how long a request may take to arrive. `LanListener` accepts at most
-`maximum_offers_per_second` new offers, and a `Discovery` that only answers can set `keep_responses = false`. `Authority.verifier()` downloads Minecraft's keys when it meets an unknown one,
+ `request_read_timeout_ms` bounds how long a request may take to arrive. Joins that fail fast, such as one with a
+bad identity, never hold a slot for long, so an address may also start only `maximum_joins_per_second_per_address`
+(4) joins a second once a burst of `join_burst_per_address` (16) is spent, refused with 429, and all addresses
+together `maximum_joins_per_second` (128), refused with 503. An offer has to look like a data channel description
+and pass its identity check before the answer is signed or a native peer is created. `listener.metrics()` returns
+totals and current counts, with rejections by `EndpointListenerRejection` reason, and is cheap enough to sample often.
+
+`LanListener` accepts at most `maximum_offers_per_second` new offers and, since senders choose their network IDs,
+counts pending offers by source address too with `maximum_negotiations_per_address` (4). It also checks an offer's
+identity before creating its peer. A connection ignores a repeated offer or answer instead of failing. Discovery
+replies cost a token per started KiB, 64 a second overall and 4 a second per destination after a burst of 8, so a
+spoofed request can't aim the port at one host, and a full `maximum_servers` table forgets the peer heard from least
+recently. A `Discovery` that only answers can set `keep_responses = false`. `Authority.verifier()` downloads Minecraft's keys when it meets an unknown one,
 while `cachedVerifier()` never waits and refreshes in the background, for threads that serve other
 connections. Set `allow_anonymous = true` to accept clients without an identity, for testing.
+
+`Connection.processStats()` adds up live peers, queue pressure and reassembly memory across the process.
+`Connection.setReassemblyBudget` caps what all connections together hold for partly received messages, 1 GiB by
+default, and a connection whose next fragment would pass it fails with `error.ReassemblyBudgetExceeded`.
 
 When a connection's receive queue (`queue_bytes`, `queue_entries`) fills up, it stops reading SCTP
 until half of it is drained, so a slow reader throttles its sender instead of losing the connection.
@@ -159,6 +174,7 @@ zig build test
 zig build test-integration -Doptimize=ReleaseSafe
 zig build fuzz
 zig build stress -Doptimize=ReleaseFast -- --connections 100 --duration-ms 10000
+zig build bench-join -Doptimize=ReleaseFast  # join latency, alone and under a junk flood
 sh tests/interop/run.sh            # needs Go
 ```
 

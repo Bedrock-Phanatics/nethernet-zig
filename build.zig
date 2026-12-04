@@ -339,6 +339,13 @@ pub fn build(b: *std.Build) void {
     );
     stress_step.dependOn(&run_stress.step);
 
+    const join_module = createModule(b, "tests/bench/join.zig", target, optimize);
+    join_module.addImport("nethernet", nethernet);
+    const join_bench = b.addExecutable(.{ .name = "join-bench", .root_module = join_module });
+    const run_join = b.addRunArtifact(join_bench);
+    addNativeRuntime(b, run_join, target, native_prefix, sanitizer_runtime);
+    b.step("bench-join", "Measure HTTP join latency, alone and under a flood of junk joins").dependOn(&run_join.step);
+
     const echo_module = createModule(b, "tests/bench/echo.zig", target, optimize);
     echo_module.addImport("nethernet", nethernet);
     const echo = b.addExecutable(.{ .name = "nethernet-echo", .root_module = echo_module });
