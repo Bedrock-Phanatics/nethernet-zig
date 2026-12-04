@@ -4,7 +4,8 @@ const builtin = @import("builtin");
 const advertise = @import("../transport/advertise.zig");
 const auth = @import("../auth/sdp.zig");
 const jwt = @import("../auth/token.zig");
-const Signal = @import("../protocol/signal.zig").Signal;
+const signal_protocol = @import("../protocol/signal.zig");
+const Signal = signal_protocol.Signal;
 const conn = @import("../transport/connection.zig");
 const limit = @import("../internal/limit.zig");
 const Wakeup = @import("../internal/wakeup.zig").Wakeup;
@@ -39,11 +40,13 @@ pub const Options = struct {
     maximum_pending_accepts: usize = 64,
     /// Joins one address may start per second once `join_burst_per_address` is spent, counted like
     /// `maximum_negotiations_per_address`. Joins that fail fast, such as a bad identity, never hold a
-    /// negotiation slot for long, so this is what stops one address from keeping the verifier busy. Unlimited when null.
+    /// negotiation slot for long, so this is what stops one address from keeping the verifier busy. Unlimited
+    /// when null, and lifted with `maximum_negotiations_per_address`, since behind a proxy every join shares one.
     maximum_joins_per_second_per_address: ?u32 = 4,
     join_burst_per_address: u32 = 16,
-    /// Joins started per second across every address, 0 is unlimited. Identity checks and native peers take CPU
-    /// that established players share. It is checked after the per-address limit, so one address can't spend it.
+    /// Plausible offers whose identity is checked per second across every address, 0 is unlimited. Identity
+    /// checks and native peers take CPU that established players share. Malformed requests and those an
+    /// address's own limits refuse never spend it.
     maximum_joins_per_second: u32 = 128,
     /// Bounds the whole join, from the request to an established connection.
     request_timeout_ms: u32 = 20000,
@@ -351,15 +354,18 @@ pub const Listener = struct {
         };
     }
 
-    /// Spends the address's token before the shared one, so a single flooding address only drains its own.
-    fn takeJoin(self: *Listener, address: std.Io.net.IpAddress) ?Rejection {
+    fn takeAddressJoin(self: *Listener, address: std.Io.net.IpAddress) bool {
+        const rate = self.options.maximum_joins_per_second_per_address orelse return true;
+        if (self.options.maximum_negotiations_per_address == null or limit.isLoopback(address)) return true;
         self.accept_mutex.lockUncancelable(self.io);
         defer self.accept_mutex.unlock(self.io);
-        if (self.options.maximum_joins_per_second_per_address) |rate| if (!limit.isLoopback(address)) {
-            const now = std.Io.Clock.awake.now(self.io);
-            if (!self.join_rates.take(address, rate, self.options.join_burst_per_address, 1, now)) return .address_rate;
-        };
-        return if (self.joins.take(self.io)) null else .rate;
+        return self.join_rates.take(address, rate, self.options.join_burst_per_address, 1, std.Io.Clock.awake.now(self.io));
+    }
+
+    fn takeSharedJoin(self: *Listener) bool {
+        self.accept_mutex.lockUncancelable(self.io);
+        defer self.accept_mutex.unlock(self.io);
+        return self.joins.take(self.io);
     }
 
     fn releaseNegotiation(self: *Listener, address: std.Io.net.IpAddress) void {
@@ -723,10 +729,10 @@ pub const Listener = struct {
         }
 
         // Before the body is read, so a refused join costs as little as possible.
-        if (self.takeJoin(stream.socket.address)) |reason| {
-            self.trace("POST HTTP {s} (join rate)", .{if (reason == .rate) "503" else "429"});
-            return self.refuse(reason, &request, response_state, "", .{
-                .status = if (reason == .rate) .service_unavailable else .too_many_requests,
+        if (!self.takeAddressJoin(stream.socket.address)) {
+            self.trace("POST HTTP 429 (address join rate)", .{});
+            return self.refuse(.address_rate, &request, response_state, "", .{
+                .status = .too_many_requests,
                 .keep_alive = false,
                 .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
             });
@@ -797,6 +803,23 @@ pub const Listener = struct {
             });
         }
         defer self.releaseNegotiation(stream.socket.address);
+
+        // Garbage is turned away before it can spend the shared budget that plausible offers need.
+        if (!signal_protocol.plausibleDescription(body)) {
+            self.trace("POST HTTP 400 (implausible offer)", .{});
+            return self.refuse(.malformed, &request, response_state, "", .{
+                .status = .bad_request,
+                .keep_alive = false,
+            });
+        }
+        if (!self.takeSharedJoin()) {
+            self.trace("POST HTTP 503 (join rate)", .{});
+            return self.refuse(.rate, &request, response_state, "", .{
+                .status = .service_unavailable,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
+            });
+        }
 
         var connection_options = self.options.connection;
         connection_options.native.disable_trickle = true;
@@ -1171,23 +1194,26 @@ test "HTTP capacity exhaustion returns 503 and releases reservations" {
     try std.testing.expectEqual(@as(usize, 0), metrics.pending_accepts);
 }
 
-test "join rates are kept per address before the shared budget" {
+test "join rates are kept per address and lifted with the per-address caps" {
     var listener: Listener = undefined;
     listener.io = std.testing.io;
     listener.accept_mutex = .init;
     listener.join_rates = .{};
     listener.options = .{ .maximum_joins_per_second_per_address = 1, .join_burst_per_address = 2 };
-    listener.joins = .{ .rate = 3 };
+    listener.joins = .{ .rate = 1 };
     const flooding: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 1 }, .port = 1 } };
     const other: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 2 }, .port = 1 } };
-    try std.testing.expectEqual(null, listener.takeJoin(flooding));
-    try std.testing.expectEqual(null, listener.takeJoin(flooding));
-    // The flooding address is refused on its own budget and leaves the shared one for others.
-    for (0..10) |_| try std.testing.expectEqual(Rejection.address_rate, listener.takeJoin(flooding).?);
-    try std.testing.expectEqual(null, listener.takeJoin(other));
-    try std.testing.expectEqual(Rejection.rate, listener.takeJoin(other).?);
-    // Loopback skips the per-address budget but not the shared one.
-    try std.testing.expectEqual(Rejection.rate, listener.takeJoin(.{ .ip4 = .loopback(1) }).?);
+    try std.testing.expect(listener.takeAddressJoin(flooding));
+    try std.testing.expect(listener.takeAddressJoin(flooding));
+    for (0..10) |_| try std.testing.expect(!listener.takeAddressJoin(flooding));
+    try std.testing.expect(listener.takeAddressJoin(other));
+    try std.testing.expect(listener.takeAddressJoin(.{ .ip4 = .loopback(1) }));
+    try std.testing.expect(listener.takeSharedJoin());
+    try std.testing.expect(!listener.takeSharedJoin());
+
+    // Behind a proxy every join shares one address, so lifting the per-address caps lifts this too.
+    listener.options.maximum_negotiations_per_address = null;
+    try std.testing.expect(listener.takeAddressJoin(flooding));
 }
 
 test "an error response written during a close keeps the cancelation for the worker" {

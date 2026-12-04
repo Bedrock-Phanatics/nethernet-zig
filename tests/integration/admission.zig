@@ -75,6 +75,21 @@ const Flood = struct {
         }
     }
 
+    fn post(io: std.Io, address: std.Io.net.IpAddress, body: []const u8) void {
+        const stream = address.connect(io, .{ .mode = .stream }) catch return;
+        defer stream.close(io);
+        var write_buffer: [512]u8 = undefined;
+        var writer = stream.writer(io, &write_buffer);
+        writer.interface.print(
+            "POST /v1/join/1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/sdp\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ body.len, body },
+        ) catch return;
+        writer.interface.flush() catch return;
+        var read_buffer: [256]u8 = undefined;
+        var reader = stream.reader(io, &read_buffer);
+        _ = reader.interface.take(12) catch {};
+    }
+
     fn stall(io: std.Io, address: std.Io.net.IpAddress) void {
         const stream = address.connect(io, .{ .mode = .stream }) catch return;
         defer stream.close(io);
@@ -123,25 +138,25 @@ test "a flood of junk joins and stalled requests leaves the listener serving and
     for (&flooding) |*future| future.await(io);
     for (&stalled) |*future| future.await(io);
 
-    // Workers count a request once its connection closes, so wait for the last ones to settle.
+    // Workers count a request once its connection closes, so wait for the last ones to settle. Every refused
+    // request is counted exactly once, under whichever reason ended it.
     const started = std.Io.Clock.awake.now(io);
     var metrics = listener.metrics();
+    var rejected: u64 = 0;
     while (metrics.open_connections != 0 or metrics.active_negotiations != 0 or
-        metrics.rejections.get(.timeout) < stalled_count)
+        rejected < flooders * per_flooder + stalled_count)
     {
         if (elapsedMs(started, io) > 10_000) return error.Timeout;
         try std.Io.sleep(io, .fromMilliseconds(10), .awake);
         metrics = listener.metrics();
+        rejected = 0;
+        for (metrics.rejections.values) |count| rejected += count;
     }
 
     try std.testing.expectEqual(@as(u64, 1), metrics.accepted);
     try std.testing.expectEqual(@as(u64, flooders * per_flooder + 1), metrics.joins);
     try std.testing.expect(metrics.connections >= flooders * per_flooder + stalled_count + 1);
-    var rejected: u64 = 0;
-    for (std.enums.values(nethernet.EndpointListenerRejection)) |reason| {
-        if (reason != .timeout) rejected += metrics.rejections.get(reason);
-    }
-    try std.testing.expectEqual(@as(u64, flooders * per_flooder), rejected);
+    try std.testing.expectEqual(@as(u64, flooders * per_flooder + stalled_count), rejected);
     try std.testing.expectEqual(@as(usize, 0), metrics.pending_accepts);
 
     server.close();
@@ -149,11 +164,16 @@ test "a flood of junk joins and stalled requests leaves the listener serving and
     try std.testing.expectEqual(peers_before + 2, Connection.processStats().live_peers);
 }
 
-test "the shared join budget turns a burst away with 503 and recovers" {
+test "the shared join budget turns plausible offers away with 503 and garbage never spends it" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    const Verifier = struct {
+        fn verify(_: ?*anyopaque, _: []const u8) anyerror!?nethernet.sdp_identity.Key {
+            return null;
+        }
+    };
     const listener = try Listener.listen(allocator, io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{
-        .connection = .{ .allow_anonymous = true },
+        .connection = .{ .allow_anonymous = true, .verify_client = .{ .verify = Verifier.verify } },
         .maximum_joins_per_second = 2,
     });
     defer listener.destroy();
@@ -161,15 +181,15 @@ test "the shared join budget turns a burst away with 503 and recovers" {
 
     Flood.junk(io, address, 6);
     var metrics = listener.metrics();
-    try std.testing.expect(metrics.rejections.get(.rate) >= 3);
+    try std.testing.expectEqual(@as(u64, 6), metrics.rejections.get(.malformed));
+    try std.testing.expectEqual(@as(u64, 0), metrics.rejections.get(.rate));
 
-    try std.Io.sleep(io, .fromMilliseconds(1100), .awake);
-    const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{address.getPort()});
-    defer allocator.free(origin);
-    const client = try nethernet.dialEndpoint(allocator, io, origin, 12, .{});
-    defer client.destroy();
-    const server = try listener.accept();
-    defer server.destroy();
+    // An offer that looks real takes a token before its identity is refused.
+    const plausible = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
+        "a=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\na=fingerprint:sha-256 00:11\r\n";
+    for (0..6) |_| Flood.post(io, address, plausible);
     metrics = listener.metrics();
-    try std.testing.expectEqual(@as(u64, 1), metrics.accepted);
+    try std.testing.expect(metrics.rejections.get(.rate) >= 3);
+    try std.testing.expect(metrics.rejections.get(.identity) >= 2);
+    try std.testing.expectEqual(@as(u64, 6), metrics.rejections.get(.rate) + metrics.rejections.get(.identity));
 }
