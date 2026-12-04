@@ -93,8 +93,9 @@ has to pass that check before the answer is signed or a native peer is created. 
 totals and current counts, with rejections by `EndpointListenerRejection` reason, and is cheap enough to sample often.
 
 `LanListener` accepts at most `maximum_offers_per_second` new offers and, since senders choose their network IDs,
-counts pending offers by source address too with `maximum_negotiations_per_address` (4). It also checks an offer's
-identity before creating its peer. A connection ignores a repeated offer or answer instead of failing. Discovery
+counts pending offers by source address too with `maximum_negotiations_per_address` (4). An offer that doesn't look
+like a data channel description is dropped without spending that budget, and one that does has its identity checked
+before its peer is created. A connection ignores a repeated offer or answer instead of failing. Discovery
 replies cost a token per started KiB, 64 a second overall and 4 a second per destination after a burst of 8, so a
 spoofed request can't aim the port at one host, and a full `maximum_servers` table forgets the peer heard from least
 recently. A `Discovery` that only answers can set `keep_responses = false`. `Authority.verifier()` downloads Minecraft's keys when it meets an unknown one,

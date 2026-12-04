@@ -6,7 +6,8 @@ const discovery_client = @import("../discovery/client.zig");
 const Discovery = discovery_client.Discovery;
 const address_limit = @import("../internal/limit.zig");
 const wake = @import("../internal/wakeup.zig");
-const Signal = @import("../protocol/signal.zig").Signal;
+const signal_protocol = @import("../protocol/signal.zig");
+const Signal = signal_protocol.Signal;
 const conn = @import("../transport/connection.zig");
 
 pub const Options = struct {
@@ -240,7 +241,9 @@ pub const Listener = struct {
             return;
         };
 
-        if (!self.offers.take(self.discovery.io)) {
+        // Garbage costs nothing to send, so it is dropped before it can spend the budget real offers need, and
+        // unanswered, since its source may be forged.
+        if (!signal_protocol.plausibleDescription(signal.data) or !self.offers.take(self.discovery.io)) {
             self.rejected_negotiations +|= 1;
             return;
         }
@@ -538,6 +541,17 @@ test "LAN offers are capped per source address and verified before a peer exists
     // A repeated offer for a pending negotiation is left to it, not counted again.
     try listener.handle(.{ .kind = Signal.offer, .connection_id = 1, .network_id = &names[0], .data = offer });
     try std.testing.expectEqual(@as(u64, 2), listener.rejectedNegotiations());
+
+    // Garbage never spends the offer budget, so the one offer a second still gets through.
+    const budgeted = try Listener.listen(allocator, discovery, .{
+        .connection = .{ .allow_anonymous = true },
+        .maximum_offers_per_second = 1,
+    });
+    defer budgeted.destroy();
+    for (0..5) |id| try budgeted.handle(.{ .kind = Signal.offer, .connection_id = 20 + id, .network_id = &names[2], .data = "v=0\r\nnot an offer\r\n" });
+    try budgeted.handle(.{ .kind = Signal.offer, .connection_id = 30, .network_id = &names[2], .data = offer });
+    try std.testing.expectEqual(@as(u64, 5), budgeted.rejectedNegotiations());
+    try std.testing.expect(budgeted.pending[0] != null);
 
     const Reject = struct {
         fn verify(_: ?*anyopaque, _: []const u8) anyerror!?auth.Key {
