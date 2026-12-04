@@ -200,8 +200,9 @@ test "LAN host bounds malformed traffic and server count" {
         _ = try client.poll(1000);
         _ = try server.poll(1000);
     }
+    // A forged sender can't lock new peers out, the one heard from least recently makes room.
     try std.testing.expectEqual(@as(u32, 1), server.servers.count());
-
+    try std.testing.expect(server.servers.contains(12));
     try std.testing.expectEqual(@as(u64, 1), server.dropped_servers);
 }
 

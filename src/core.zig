@@ -13,6 +13,7 @@ pub const DiscoveryOptions = discovery.Options;
 pub const discovery_codec = @import("discovery/codec.zig");
 pub const server_data = @import("discovery/server_data.zig");
 pub const ServerData = server_data.ServerData;
+pub const limit = @import("internal/limit.zig");
 pub const queue = @import("internal/queue.zig");
 pub const wakeup = @import("internal/wakeup.zig");
 pub const ErrorCode = @import("protocol/error_code.zig").ErrorCode;

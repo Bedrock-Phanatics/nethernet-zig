@@ -2,6 +2,7 @@ const std = @import("std");
 
 const wake = @import("../internal/wakeup.zig");
 const Signal = @import("../protocol/signal.zig").Signal;
+const limit = @import("../internal/limit.zig");
 const codec = @import("codec.zig");
 const reliable = @import("reliable.zig");
 const ServerData = @import("server_data.zig").ServerData;
@@ -13,29 +14,14 @@ pub const default_port = 7551;
 const address_lifetime_ms = 60_000;
 const response_lifetime_ms = 5_000;
 /// Request sources can be spoofed, so replies are capped to keep the port from amplifying floods.
-/// Vanilla asks every two seconds, so this still serves over a hundred clients at once.
+/// Vanilla asks every two seconds, so this still serves over a hundred clients at once. A reply costs one
+/// token per started KiB, so a large advertisement can't multiply what the cap lets out.
 const maximum_replies_per_second = 64;
+/// One spoofed victim gets at most this much of the budget, a few times what its own requests would draw.
+const maximum_replies_per_second_per_address = 4;
+const reply_burst_per_address = 8;
 
-pub const RateLimit = struct {
-    rate: u32,
-    tokens: u32 = 0,
-    refilled: ?std.Io.Timestamp = null,
-
-    /// Always true when `rate` is 0.
-    pub fn take(self: *RateLimit, io: std.Io) bool {
-        if (self.rate == 0) return true;
-        if (self.tokens == 0) {
-            const now = std.Io.Clock.awake.now(io);
-            const elapsed: u64 = if (self.refilled) |last| @intCast(@max(last.durationTo(now).toMilliseconds(), 0)) else 1000;
-            const refill = @min(@as(u64, self.rate), elapsed * self.rate / 1000);
-            if (refill == 0) return false;
-            self.tokens = @intCast(refill);
-            self.refilled = now;
-        }
-        self.tokens -= 1;
-        return true;
-    }
-};
+pub const RateLimit = limit.RateLimit;
 
 pub const Options = struct {
     network_id: u64 = 0,
@@ -79,6 +65,7 @@ pub const Discovery = struct {
     closed: bool = false,
 
     replies: RateLimit = .{ .rate = maximum_replies_per_second },
+    reply_rates: limit.AddressRates = .{},
     reliable_windows: reliable.Windows = .{},
     malformed_datagrams: u64 = 0,
     dropped_servers: u64 = 0,
@@ -278,7 +265,7 @@ pub const Discovery = struct {
         if (decoded.packet == .request) {
             // Requests can come from spoofed sources, so a reply that fails to send is dropped
             const data = self.advertisement orelse return null;
-            if (self.replies.take(self.io))
+            if (self.replyAllowed(message.from, @intCast(1 + data.len * 2 / 1024)))
                 self.write(.{ .response = data }, message.from) catch |err| self.keepCancel(err)
             else
                 self.dropped_replies +|= 1;
@@ -298,10 +285,7 @@ pub const Discovery = struct {
 
         if (!self.servers.contains(decoded.sender_id) and
             self.servers.count() >= self.options.maximum_servers)
-        {
-            self.dropped_servers +|= 1;
-            return null;
-        }
+            self.forgetOldestServer();
 
         const entry = self.servers.getOrPutAssumeCapacity(decoded.sender_id);
         const now = std.Io.Clock.awake.now(self.io);
@@ -330,6 +314,31 @@ pub const Discovery = struct {
         }
 
         return null;
+    }
+
+    fn replyAllowed(self: *Discovery, address: std.Io.net.IpAddress, cost: u32) bool {
+        if (!limit.isLoopback(address) and !self.reply_rates.take(
+            address,
+            maximum_replies_per_second_per_address,
+            reply_burst_per_address,
+            cost,
+            std.Io.Clock.awake.now(self.io),
+        )) return false;
+        return self.replies.takeMany(self.io, cost);
+    }
+
+    /// Sender IDs can be forged, so a full table makes room by forgetting the peer heard from least recently
+    /// instead of turning new peers away until entries expire.
+    // ponytail: linear scan per new sender once full, a heap keyed by last_seen if maximum_servers grows large.
+    fn forgetOldestServer(self: *Discovery) void {
+        var iterator = self.servers.iterator();
+        var oldest = iterator.next() orelse return;
+        while (iterator.next()) |entry| {
+            if (entry.value_ptr.last_seen.nanoseconds < oldest.value_ptr.last_seen.nanoseconds) oldest = entry;
+        }
+        if (oldest.value_ptr.response) |data| self.allocator.free(data);
+        self.servers.removeByPtr(oldest.key_ptr);
+        self.dropped_servers +|= 1;
     }
 
     fn parseSignal(self: *Discovery, sender_id: u64, data: []const u8) !?Signal {
@@ -683,6 +692,29 @@ test "unreachable request destinations don't stop discovery" {
     _ = try server.poll(1000);
     _ = try client.poll(1000);
     try std.testing.expect(client.servers.contains(2));
+}
+
+test "reply budgets are weighted by size and capped per destination" {
+    const io = std.testing.io;
+    var budget: RateLimit = .{ .rate = 4 };
+    try std.testing.expect(budget.takeMany(io, 3));
+    try std.testing.expect(!budget.takeMany(io, 2));
+    try std.testing.expect(budget.take(io));
+    try std.testing.expect(!budget.take(io));
+    var large: RateLimit = .{ .rate = 4 };
+    try std.testing.expect(large.takeMany(io, 100));
+    try std.testing.expect(!large.take(io));
+
+    const discovery = try Discovery.listen(std.testing.allocator, io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{});
+    defer discovery.destroy();
+    const victim = try std.Io.net.IpAddress.parseLiteral("198.51.100.7:7551");
+    for (0..reply_burst_per_address) |_| try std.testing.expect(discovery.replyAllowed(victim, 1));
+    try std.testing.expect(!discovery.replyAllowed(victim, 1));
+    try std.testing.expect(discovery.replyAllowed(try std.Io.net.IpAddress.parseLiteral("198.51.100.8:7551"), 1));
+    // Loopback has no per-destination cap, only the shared one.
+    var granted: usize = 0;
+    for (0..2 * maximum_replies_per_second) |_| granted += @intFromBool(discovery.replyAllowed(.{ .ip4 = .loopback(7551) }, 1));
+    try std.testing.expect(granted < 2 * maximum_replies_per_second and granted > reply_burst_per_address);
 }
 
 test "identical discovery responses do not allocate again" {
