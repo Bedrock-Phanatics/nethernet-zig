@@ -81,6 +81,12 @@ pub const AddressRates = struct {
         return true;
     }
 
+    /// Gives back what `take` charged, up to the burst, for work that turned out legitimate.
+    pub fn give(self: *AddressRates, address: IpAddress, burst: u32, cost: u32) void {
+        const entry = self.find(address) orelse return;
+        entry.millitokens = @min(entry.millitokens + @as(u64, cost) * 1000, @as(u64, @max(burst, 1)) * 1000);
+    }
+
     fn find(self: *AddressRates, address: IpAddress) ?*Entry {
         for (self.entries[0..self.len]) |*entry| if (sameHost(entry.host, address)) return entry;
         return null;
@@ -128,6 +134,11 @@ test "per-address buckets refill at their rate and cap at the burst" {
 
     // A cost above the burst still goes through once the bucket is full.
     try std.testing.expect(rates.take(b, 2, 3, 10, at(3_600_000)));
+    try std.testing.expect(!rates.take(b, 2, 3, 1, at(3_600_000)));
+
+    // Given back tokens can be taken again, but never past the burst.
+    for (0..10) |_| rates.give(b, 3, 1);
+    for (0..3) |_| try std.testing.expect(rates.take(b, 2, 3, 1, at(3_600_000)));
     try std.testing.expect(!rates.take(b, 2, 3, 1, at(3_600_000)));
 }
 

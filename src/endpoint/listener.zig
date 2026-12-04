@@ -40,8 +40,10 @@ pub const Options = struct {
     maximum_pending_accepts: usize = 64,
     /// Joins one address may start per second once `join_burst_per_address` is spent, counted like
     /// `maximum_negotiations_per_address`. Joins that fail fast, such as a bad identity, never hold a
-    /// negotiation slot for long, so this is what stops one address from keeping the verifier busy. Unlimited
-    /// when null, and lifted with `maximum_negotiations_per_address`, since behind a proxy every join shares one.
+    /// negotiation slot for long, so this is what stops one address from keeping the verifier busy. A join that
+    /// reaches `accept` gives its token back, so players sharing an address are bounded by the negotiation caps
+    /// alone. Unlimited when null, and lifted with `maximum_negotiations_per_address`, since behind a proxy every
+    /// join shares one.
     maximum_joins_per_second_per_address: ?u32 = 4,
     join_burst_per_address: u32 = 16,
     /// Plausible offers whose identity is checked per second across every address, 0 is unlimited. Identity
@@ -354,12 +356,25 @@ pub const Listener = struct {
         };
     }
 
+    fn addressJoinRate(self: *const Listener, address: std.Io.net.IpAddress) ?u32 {
+        if (self.options.maximum_negotiations_per_address == null or limit.isLoopback(address)) return null;
+        return self.options.maximum_joins_per_second_per_address;
+    }
+
     fn takeAddressJoin(self: *Listener, address: std.Io.net.IpAddress) bool {
-        const rate = self.options.maximum_joins_per_second_per_address orelse return true;
-        if (self.options.maximum_negotiations_per_address == null or limit.isLoopback(address)) return true;
+        const rate = self.addressJoinRate(address) orelse return true;
         self.accept_mutex.lockUncancelable(self.io);
         defer self.accept_mutex.unlock(self.io);
         return self.join_rates.take(address, rate, self.options.join_burst_per_address, 1, std.Io.Clock.awake.now(self.io));
+    }
+
+    /// A join that reached `accept` gives its token back, so the rate only holds back joins that fail, and many
+    /// players reconnecting from one shared address are bounded by the negotiation caps alone.
+    fn refundAddressJoin(self: *Listener, address: std.Io.net.IpAddress) void {
+        if (self.addressJoinRate(address) == null) return;
+        self.accept_mutex.lockUncancelable(self.io);
+        defer self.accept_mutex.unlock(self.io);
+        self.join_rates.give(address, self.options.join_burst_per_address, 1);
     }
 
     fn takeSharedJoin(self: *Listener) bool {
@@ -982,6 +997,7 @@ pub const Listener = struct {
         transferred = true;
         accept_reserved = false;
         _ = self.accepted_count.fetchAdd(1, .monotonic);
+        self.refundAddressJoin(stream.socket.address);
         if (self.options.wakeup) |wakeup| wakeup.signal(self.io);
         self.trace("both data channels open; connection accepted", .{});
     }
@@ -1214,6 +1230,11 @@ test "join rates are kept per address and lifted with the per-address caps" {
     try std.testing.expect(listener.takeAddressJoin(.{ .ip4 = .loopback(1) }));
     try std.testing.expect(listener.takeSharedJoin());
     try std.testing.expect(!listener.takeSharedJoin());
+
+    // A join that completed gives its token back.
+    listener.refundAddressJoin(flooding);
+    try std.testing.expect(listener.takeAddressJoin(flooding));
+    try std.testing.expect(!listener.takeAddressJoin(flooding));
 
     // Behind a proxy every join shares one address, so lifting the per-address caps lifts this too.
     listener.options.maximum_negotiations_per_address = null;
