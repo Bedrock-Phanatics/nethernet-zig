@@ -4,6 +4,7 @@ const auth = @import("../auth/sdp.zig");
 const codec = @import("../discovery/codec.zig");
 const discovery_client = @import("../discovery/client.zig");
 const Discovery = discovery_client.Discovery;
+const address_limit = @import("../internal/limit.zig");
 const wake = @import("../internal/wakeup.zig");
 const Signal = @import("../protocol/signal.zig").Signal;
 const conn = @import("../transport/connection.zig");
@@ -12,6 +13,9 @@ pub const Options = struct {
     connection: conn.Options = .{},
     maximum_negotiations: usize = 64,
     maximum_negotiations_per_peer: usize = 4,
+    /// Network IDs are chosen by the sender, so this also counts by the address offers came from, like
+    /// `EndpointListenerOptions.maximum_negotiations_per_address`. Unlimited when null, loopback is exempt.
+    maximum_negotiations_per_address: ?usize = 4,
     /// New offers accepted per second across all peers, 0 is unlimited. Sender IDs are chosen by the sender, so
     /// this is what bounds the native peers and signature checks a LAN flood costs the polling thread.
     maximum_offers_per_second: u32 = 16,
@@ -26,6 +30,8 @@ pub const Listener = struct {
     discovery: *Discovery,
     options: Options,
     pending: []?*conn.Connection,
+    /// Where each pending offer came from.
+    origins: []std.Io.net.IpAddress,
     closed: bool = false,
     wakeup: wake.Wakeup = .{},
     rejected_negotiations: u64 = 0,
@@ -39,7 +45,8 @@ pub const Listener = struct {
         try conn.validateServerIdentity(options.connection);
         if (options.maximum_negotiations == 0 or
             options.maximum_negotiations_per_peer == 0 or
-            options.maximum_negotiations_per_peer > options.maximum_negotiations)
+            options.maximum_negotiations_per_peer > options.maximum_negotiations or
+            options.maximum_negotiations_per_address == @as(?usize, 0))
         {
             return error.InvalidConfiguration;
         }
@@ -51,7 +58,9 @@ pub const Listener = struct {
             ?*conn.Connection,
             options.maximum_negotiations,
         );
+        errdefer allocator.free(pending);
         @memset(pending, null);
+        const origins = try allocator.alloc(std.Io.net.IpAddress, options.maximum_negotiations);
 
         var actual_options = options;
         if (options.sign_answers and actual_options.connection.identity == null and
@@ -65,6 +74,7 @@ pub const Listener = struct {
             .discovery = discovery,
             .options = actual_options,
             .pending = pending,
+            .origins = origins,
             .offers = .{ .rate = options.maximum_offers_per_second },
         };
 
@@ -93,6 +103,7 @@ pub const Listener = struct {
     pub fn destroy(self: *Listener) void {
         self.close();
         self.allocator.free(self.pending);
+        self.allocator.free(self.origins);
         self.allocator.destroy(self);
     }
 
@@ -152,7 +163,7 @@ pub const Listener = struct {
             }
 
             const event = connection.pollNegotiation() catch |err| {
-                self.report(connection, err) catch {};
+                self.report(connection.id, connection.remote_id, err) catch {};
                 connection.destroy();
                 slot.* = null;
                 continue;
@@ -178,13 +189,21 @@ pub const Listener = struct {
     }
 
     fn handle(self: *Listener, signal: Signal) !void {
-        var free_slot: ?*?*conn.Connection = null;
-        var peer_pending: usize = 0;
+        const is_offer = std.mem.eql(u8, signal.kind, Signal.offer);
+        // The sender was just located, so its address is known for every signal that gets here.
+        const sender = std.fmt.parseInt(u64, signal.network_id, 10) catch return;
+        const origin = (self.discovery.servers.get(sender) orelse return).endpoint;
+        const per_address = if (address_limit.isLoopback(origin)) null else self.options.maximum_negotiations_per_address;
 
-        for (self.pending) |*slot| {
+        var free_slot: ?usize = null;
+        var peer_pending: usize = 0;
+        var address_pending: usize = 0;
+
+        for (self.pending, 0..) |*slot, index| {
             if (slot.*) |connection| {
                 if (std.mem.eql(u8, connection.remote_id, signal.network_id))
                     peer_pending += 1;
+                if (address_limit.sameHost(self.origins[index], origin)) address_pending += 1;
 
                 const matches_connection =
                     connection.id == signal.connection_id and
@@ -192,10 +211,9 @@ pub const Listener = struct {
 
                 if (!matches_connection) continue;
 
-                if (std.mem.eql(u8, signal.kind, Signal.offer)) return;
-
+                // A repeated offer is ignored by the connection, other signals move it along.
                 connection.applySignal(signal) catch |err| {
-                    self.report(connection, err) catch {};
+                    self.report(connection.id, connection.remote_id, err) catch {};
                     connection.destroy();
                     slot.* = null;
                 };
@@ -204,13 +222,15 @@ pub const Listener = struct {
             }
 
             if (free_slot == null) {
-                free_slot = slot;
+                free_slot = index;
             }
         }
 
-        if (!std.mem.eql(u8, signal.kind, Signal.offer)) return;
+        if (!is_offer) return;
 
-        if (peer_pending >= self.options.maximum_negotiations_per_peer) {
+        if (peer_pending >= self.options.maximum_negotiations_per_peer or
+            (per_address != null and address_pending >= per_address.?))
+        {
             self.rejected_negotiations +|= 1;
             return;
         }
@@ -237,6 +257,19 @@ pub const Listener = struct {
             .{self.discovery.id},
         );
 
+        // Checked before the peer exists, as the HTTP listener does, so a refused offer never costs one.
+        const identity = conn.verifyRemoteIdentity(
+            self.allocator,
+            self.discovery.io,
+            connection_options,
+            .server,
+            signal.data,
+        ) catch |err| {
+            self.rejected_negotiations +|= 1;
+            self.report(signal.connection_id, signal.network_id, err) catch {};
+            return;
+        };
+
         // One offer that can't get a peer must not end accepting for everyone else.
         const connection = conn.Connection.create(
             self.allocator,
@@ -250,19 +283,21 @@ pub const Listener = struct {
             return;
         };
 
-        connection.applySignal(signal) catch |err| {
-            self.report(connection, err) catch {};
+        connection.applyVerifiedOffer(signal, identity) catch |err| {
+            self.report(connection.id, connection.remote_id, err) catch {};
             connection.destroy();
             return;
         };
 
         connection.peer.subscribe(self.notifier());
-        slot.* = connection;
+        self.pending[slot] = connection;
+        self.origins[slot] = origin;
     }
 
     fn report(
         self: *Listener,
-        connection: *conn.Connection,
+        connection_id: u64,
+        network_id: []const u8,
         err: anyerror,
     ) !void {
         // The peer already gave up, answering its error with another is pointless.
@@ -287,8 +322,8 @@ pub const Listener = struct {
 
         try self.discovery.send(.{
             .kind = Signal.failure,
-            .connection_id = connection.id,
-            .network_id = connection.remote_id,
+            .connection_id = connection_id,
+            .network_id = network_id,
             .data = code,
         });
     }
@@ -457,4 +492,65 @@ test "LAN offers are rate limited across every sender" {
     try std.testing.expect(!offers.take(std.testing.io));
     var unlimited: discovery_client.RateLimit = .{ .rate = 0 };
     try std.testing.expect(unlimited.take(std.testing.io));
+}
+
+fn clientOffer(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const client = try conn.Connection.create(allocator, io, .client, 1, "server", .{ .native = .{ .disable_trickle = true } });
+    defer client.destroy();
+    try client.start();
+    const started = std.Io.Clock.awake.now(io);
+    while (started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 10_000) {
+        const token = client.prepareWait();
+        if (try client.pollNegotiation()) |event| return allocator.dupe(u8, event.signal.data);
+        try client.wait(token, true);
+    }
+    return error.Timeout;
+}
+
+test "LAN offers are capped per source address and verified before a peer exists" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const discovery = try Discovery.listen(allocator, io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .network_id = 2 });
+    defer discovery.destroy();
+    const offer = try clientOffer(allocator, io);
+    defer allocator.free(offer);
+
+    // Each sender ID is new, but they all come from one address.
+    const now = std.Io.Clock.awake.now(io);
+    for (1..5) |id| discovery.servers.putAssumeCapacity(id, .{
+        .endpoint = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = @intCast(id) } },
+        .last_seen = now,
+    });
+    var names: [4][1]u8 = .{ "1".*, "2".*, "3".*, "4".* };
+
+    const listener = try Listener.listen(allocator, discovery, .{
+        .connection = .{ .allow_anonymous = true },
+        .maximum_negotiations_per_address = 2,
+        .maximum_offers_per_second = 0,
+    });
+    defer listener.destroy();
+    for (&names, 1..) |*name, id| try listener.handle(.{ .kind = Signal.offer, .connection_id = id, .network_id = name, .data = offer });
+    var pending: usize = 0;
+    for (listener.pending) |slot| pending += @intFromBool(slot != null);
+    try std.testing.expectEqual(@as(usize, 2), pending);
+    try std.testing.expectEqual(@as(u64, 2), listener.rejectedNegotiations());
+
+    // A repeated offer for a pending negotiation is left to it, not counted again.
+    try listener.handle(.{ .kind = Signal.offer, .connection_id = 1, .network_id = &names[0], .data = offer });
+    try std.testing.expectEqual(@as(u64, 2), listener.rejectedNegotiations());
+
+    const Reject = struct {
+        fn verify(_: ?*anyopaque, _: []const u8) anyerror!?auth.Key {
+            return error.UntrustedIssuer;
+        }
+    };
+    const strict = try Listener.listen(allocator, discovery, .{
+        .connection = .{ .verify_client = .{ .verify = Reject.verify } },
+        .maximum_offers_per_second = 0,
+    });
+    defer strict.destroy();
+    const peers = conn.Connection.processStats().live_peers;
+    try strict.handle(.{ .kind = Signal.offer, .connection_id = 9, .network_id = &names[3], .data = offer });
+    try std.testing.expectEqual(peers, conn.Connection.processStats().live_peers);
+    try std.testing.expectEqual(@as(u64, 1), strict.rejectedNegotiations());
 }
