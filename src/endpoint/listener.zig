@@ -6,6 +6,7 @@ const auth = @import("../auth/sdp.zig");
 const jwt = @import("../auth/token.zig");
 const Signal = @import("../protocol/signal.zig").Signal;
 const conn = @import("../transport/connection.zig");
+const limit = @import("../internal/limit.zig");
 const Wakeup = @import("../internal/wakeup.zig").Wakeup;
 const maximum_sdp_size = @import("client.zig").maximum_sdp_size;
 
@@ -36,6 +37,14 @@ pub const Options = struct {
     maximum_connections_per_address: ?usize = 8,
     maximum_http_workers: usize = 32,
     maximum_pending_accepts: usize = 64,
+    /// Joins one address may start per second once `join_burst_per_address` is spent, counted like
+    /// `maximum_negotiations_per_address`. Joins that fail fast, such as a bad identity, never hold a
+    /// negotiation slot for long, so this is what stops one address from keeping the verifier busy. Unlimited when null.
+    maximum_joins_per_second_per_address: ?u32 = 4,
+    join_burst_per_address: u32 = 16,
+    /// Joins started per second across every address, 0 is unlimited. Identity checks and native peers take CPU
+    /// that established players share. It is checked after the per-address limit, so one address can't spend it.
+    maximum_joins_per_second: u32 = 128,
     /// Bounds the whole join, from the request to an established connection.
     request_timeout_ms: u32 = 20000,
     /// How long a client gets to deliver its request, out of `request_timeout_ms`. The rest is for negotiation.
@@ -48,6 +57,46 @@ pub const Options = struct {
     trace: bool = false,
     /// Signaled whenever a connection becomes ready to accept and when accepting stops.
     wakeup: ?*Wakeup = null,
+};
+
+/// Why a request was turned away, see `Metrics.rejections`.
+pub const Rejection = enum {
+    /// Closed on arrival, the address already held `maximum_connections_per_address`.
+    address_connections,
+    /// HTTP 429, the address ran past `maximum_joins_per_second_per_address`.
+    address_rate,
+    /// HTTP 503, the address already held `maximum_negotiations_per_address`.
+    address_negotiations,
+    /// HTTP 503, joins ran past `maximum_joins_per_second`.
+    rate,
+    /// HTTP 503, every one of `maximum_negotiations` was taken.
+    negotiations,
+    /// HTTP 503, `maximum_pending_accepts` connections were already negotiating or waiting for `accept`.
+    accept_queue,
+    /// A 4xx for a request that was malformed, too large or for an unknown route.
+    malformed,
+    /// HTTP 403, the offer's identity was missing or failed verification.
+    identity,
+    /// The request or the negotiation ran out of time.
+    timeout,
+    /// The client closed or reset the connection before its join finished.
+    closed,
+    /// The negotiation failed on our side or in ICE, DTLS or SCTP.
+    failed,
+};
+
+pub const Metrics = struct {
+    /// HTTP connections taken from the socket.
+    connections: u64,
+    /// `POST /v1/join/{networkId}` requests.
+    joins: u64,
+    /// Connections handed to `accept`.
+    accepted: u64,
+    rejections: std.EnumArray(Rejection, u64),
+    open_connections: usize,
+    active_negotiations: usize,
+    /// Joins negotiating or waiting for `accept`.
+    pending_accepts: usize,
 };
 
 /// TIME_WAIT from closed requests blocks a quick restart on Linux, so the port is reused, but only with
@@ -133,6 +182,12 @@ pub const Listener = struct {
     active_negotiations: usize = 0,
     active_peers: usize = 0,
     closed: bool = false,
+    join_rates: limit.AddressRates = .{},
+    joins: limit.RateLimit,
+    connection_count: std.atomic.Value(u64) = .init(0),
+    join_count: std.atomic.Value(u64) = .init(0),
+    accepted_count: std.atomic.Value(u64) = .init(0),
+    rejection_counts: [std.enums.values(Rejection).len]std.atomic.Value(u64) = @splat(.init(0)),
     token_mutex: std.Io.Mutex = .init,
     token_second: i64 = 0,
     token: ?[]u8 = null,
@@ -152,7 +207,9 @@ pub const Listener = struct {
             options.maximum_http_workers > 4096 or
             options.maximum_pending_accepts == 0 or
             options.request_timeout_ms == 0 or
-            options.request_read_timeout_ms == 0)
+            options.request_read_timeout_ms == 0 or
+            options.maximum_joins_per_second_per_address == @as(?u32, 0) or
+            options.join_burst_per_address == 0)
         {
             return error.InvalidConfiguration;
         }
@@ -196,6 +253,7 @@ pub const Listener = struct {
             .negotiators = negotiators,
             .peers = peers,
             .accepted = .init(slots),
+            .joins = .{ .rate = options.maximum_joins_per_second },
         };
 
         errdefer {
@@ -212,6 +270,40 @@ pub const Listener = struct {
         }
 
         return self;
+    }
+
+    /// Totals since `listen` and current counts, cheap enough to sample often.
+    pub fn metrics(self: *Listener) Metrics {
+        var rejections: std.EnumArray(Rejection, u64) = .initFill(0);
+        for (std.enums.values(Rejection), &self.rejection_counts) |reason, *count| rejections.set(reason, count.load(.monotonic));
+        self.accept_mutex.lockUncancelable(self.io);
+        defer self.accept_mutex.unlock(self.io);
+        return .{
+            .connections = self.connection_count.load(.monotonic),
+            .joins = self.join_count.load(.monotonic),
+            .accepted = self.accepted_count.load(.monotonic),
+            .rejections = rejections,
+            .open_connections = self.active_peers,
+            .active_negotiations = self.active_negotiations,
+            .pending_accepts = self.reserved_accepts,
+        };
+    }
+
+    fn reject(self: *Listener, reason: Rejection) void {
+        _ = self.rejection_counts[@backingInt(reason)].fetchAdd(1, .monotonic);
+    }
+
+    /// Counted once the response is committed, a request that timed out first is counted by its worker instead.
+    fn refuse(
+        self: *Listener,
+        reason: Rejection,
+        request: *std.http.Server.Request,
+        response_state: *std.atomic.Value(ResponseState),
+        body: []const u8,
+        options: std.http.Server.Request.RespondOptions,
+    ) !void {
+        try respond(request, response_state, body, options);
+        self.reject(reason);
     }
 
     pub fn accept(self: *Listener) !*conn.Connection {
@@ -249,10 +341,25 @@ pub const Listener = struct {
     }
 
     // One address can't take every negotiation slot and lock everyone else out.
-    fn reserveNegotiation(self: *Listener, address: std.Io.net.IpAddress) bool {
+    fn reserveNegotiation(self: *Listener, address: std.Io.net.IpAddress) ?Rejection {
         self.accept_mutex.lockUncancelable(self.io);
         defer self.accept_mutex.unlock(self.io);
-        return hold(self.negotiators, &self.active_negotiations, self.options.maximum_negotiations_per_address, address);
+        return switch (hold(self.negotiators, &self.active_negotiations, self.options.maximum_negotiations_per_address, address)) {
+            .held => null,
+            .full => .negotiations,
+            .address => .address_negotiations,
+        };
+    }
+
+    /// Spends the address's token before the shared one, so a single flooding address only drains its own.
+    fn takeJoin(self: *Listener, address: std.Io.net.IpAddress) ?Rejection {
+        self.accept_mutex.lockUncancelable(self.io);
+        defer self.accept_mutex.unlock(self.io);
+        if (self.options.maximum_joins_per_second_per_address) |rate| if (!limit.isLoopback(address)) {
+            const now = std.Io.Clock.awake.now(self.io);
+            if (!self.join_rates.take(address, rate, self.options.join_burst_per_address, 1, now)) return .address_rate;
+        };
+        return if (self.joins.take(self.io)) null else .rate;
     }
 
     fn releaseNegotiation(self: *Listener, address: std.Io.net.IpAddress) void {
@@ -262,29 +369,29 @@ pub const Listener = struct {
     }
 
     fn reservePeer(self: *Listener, address: std.Io.net.IpAddress) bool {
-        if (self.options.maximum_connections_per_address == null) return true;
         self.accept_mutex.lockUncancelable(self.io);
         defer self.accept_mutex.unlock(self.io);
-        return hold(self.peers, &self.active_peers, self.options.maximum_connections_per_address, address);
+        return hold(self.peers, &self.active_peers, self.options.maximum_connections_per_address, address) == .held;
     }
 
     fn releasePeer(self: *Listener, address: std.Io.net.IpAddress) void {
-        if (self.options.maximum_connections_per_address == null) return;
         self.accept_mutex.lockUncancelable(self.io);
         defer self.accept_mutex.unlock(self.io);
         drop(self.peers, &self.active_peers, address);
     }
 
-    fn hold(table: []std.Io.net.IpAddress, len: *usize, per_address: ?usize, address: std.Io.net.IpAddress) bool {
-        if (len.* == table.len) return false;
-        if (per_address) |limit| if (!isLoopback(address)) {
+    const Hold = enum { held, full, address };
+
+    fn hold(table: []std.Io.net.IpAddress, len: *usize, per_address: ?usize, address: std.Io.net.IpAddress) Hold {
+        if (len.* == table.len) return .full;
+        if (per_address) |maximum| if (!limit.isLoopback(address)) {
             var same: usize = 0;
-            for (table[0..len.*]) |held| same += @intFromBool(sameHost(held, address));
-            if (same >= limit) return false;
+            for (table[0..len.*]) |held| same += @intFromBool(limit.sameHost(held, address));
+            if (same >= maximum) return .address;
         };
         table[len.*] = address;
         len.* += 1;
-        return true;
+        return .held;
     }
 
     fn drop(table: []std.Io.net.IpAddress, len: *usize, address: std.Io.net.IpAddress) void {
@@ -367,6 +474,26 @@ pub const Listener = struct {
         };
     }
 
+    fn failureReason(err: anyerror) Rejection {
+        return switch (err) {
+            error.Timeout => .timeout,
+            error.TlsNotSupported => .malformed,
+            error.HttpConnectionClosing,
+            error.HttpRequestTruncated,
+            error.EndOfStream,
+            error.ReadFailed,
+            error.WriteFailed,
+            error.ConnectionResetByPeer,
+            error.BrokenPipe,
+            => .closed,
+            else => switch (errorStatus(err)) {
+                .forbidden => .identity,
+                .internal_server_error, .gateway_timeout => .failed,
+                else => .malformed,
+            },
+        };
+    }
+
     const ResponseState = enum(u8) { pending, committed, timed_out };
 
     fn requestTimer(io: std.Io, request_read: *const std.atomic.Value(bool), read_timeout_ms: u32, total_ms: u32) std.Io.Cancelable!void {
@@ -413,8 +540,10 @@ pub const Listener = struct {
                 },
             };
             defer stream.close(self.io);
+            _ = self.connection_count.fetchAdd(1, .monotonic);
             const address = stream.socket.address;
             if (!self.reservePeer(address)) {
+                self.reject(.address_connections);
                 self.trace("connection refused (per-address limit)", .{});
                 continue;
             }
@@ -423,6 +552,7 @@ pub const Listener = struct {
             self.handleTimed(stream) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => {
+                    self.reject(failureReason(err));
                     self.trace("request failed ({s})", .{@errorName(err)});
                     continue;
                 },
@@ -546,18 +676,19 @@ pub const Listener = struct {
             else
                 .not_found;
             self.trace("HTTP {d} (invalid route)", .{@backingInt(status)});
-            return respond(&request, response_state, "", .{
+            return self.refuse(.malformed, &request, response_state, "", .{
                 .status = status,
                 .keep_alive = false,
             });
         }
 
         const network_name = path[9..];
+        _ = self.join_count.fetchAdd(1, .monotonic);
         self.trace("POST /v1/join/{{networkId}} received", .{});
 
         if (network_name.len > 3 * conn.maximum_network_id_length or !validPercentEncoding(network_name)) {
             self.trace("POST HTTP 400 (network ID length or encoding)", .{});
-            return respond(&request, response_state, "Invalid network ID", .{
+            return self.refuse(.malformed, &request, response_state, "Invalid network ID", .{
                 .status = .bad_request,
                 .keep_alive = false,
             });
@@ -567,7 +698,7 @@ pub const Listener = struct {
         const decoded_id = std.Uri.percentDecodeInPlace(network_id);
         if (!conn.validNetworkId(decoded_id)) {
             self.trace("POST HTTP 400 (invalid network ID)", .{});
-            return respond(&request, response_state, "Invalid network ID", .{
+            return self.refuse(.malformed, &request, response_state, "Invalid network ID", .{
                 .status = .bad_request,
                 .keep_alive = false,
             });
@@ -577,7 +708,7 @@ pub const Listener = struct {
         const media_type = std.mem.trim(u8, content_type[0 .. std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len], " \t");
         if (!std.ascii.eqlIgnoreCase(media_type, "application/sdp")) {
             self.trace("POST HTTP 415 (expected application/sdp)", .{});
-            return respond(&request, response_state, "", .{
+            return self.refuse(.malformed, &request, response_state, "", .{
                 .status = .unsupported_media_type,
                 .keep_alive = false,
             });
@@ -585,9 +716,19 @@ pub const Listener = struct {
 
         if ((request.head.content_length orelse 0) > maximum_sdp_size) {
             self.trace("POST HTTP 413 (content length)", .{});
-            return respond(&request, response_state, "", .{
+            return self.refuse(.malformed, &request, response_state, "", .{
                 .status = .payload_too_large,
                 .keep_alive = false,
+            });
+        }
+
+        // Before the body is read, so a refused join costs as little as possible.
+        if (self.takeJoin(stream.socket.address)) |reason| {
+            self.trace("POST HTTP {s} (join rate)", .{if (reason == .rate) "503" else "429"});
+            return self.refuse(reason, &request, response_state, "", .{
+                .status = if (reason == .rate) .service_unavailable else .too_many_requests,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
             });
         }
 
@@ -604,7 +745,7 @@ pub const Listener = struct {
                 else => .bad_request,
             };
             self.trace("POST HTTP {d} (body read: {s})", .{ @backingInt(status), @errorName(err) });
-            return respond(&request, response_state, "", .{
+            return self.refuse(if (status == .internal_server_error) .failed else .malformed, &request, response_state, "", .{
                 .status = status,
                 .keep_alive = false,
             });
@@ -614,7 +755,7 @@ pub const Listener = struct {
 
         if (body.len == 0) {
             self.trace("POST HTTP 400 (empty offer)", .{});
-            return respond(&request, response_state, "Missing SDP offer in request body", .{
+            return self.refuse(.malformed, &request, response_state, "Missing SDP offer in request body", .{
                 .status = .bad_request,
                 .keep_alive = false,
             });
@@ -640,7 +781,7 @@ pub const Listener = struct {
 
         if (!self.reserveAccept()) {
             self.trace("POST HTTP 503 (accept queue full)", .{});
-            return respond(&request, response_state, "Accept queue full", .{
+            return self.refuse(.accept_queue, &request, response_state, "Accept queue full", .{
                 .status = .service_unavailable,
                 .keep_alive = false,
             });
@@ -648,9 +789,9 @@ pub const Listener = struct {
         var accept_reserved = true;
         defer if (accept_reserved) self.releaseAccept();
 
-        if (!self.reserveNegotiation(stream.socket.address)) {
+        if (self.reserveNegotiation(stream.socket.address)) |reason| {
             self.trace("POST HTTP 503 (negotiation capacity)", .{});
-            return respond(&request, response_state, "Negotiation capacity reached", .{
+            return self.refuse(reason, &request, response_state, "Negotiation capacity reached", .{
                 .status = .service_unavailable,
                 .keep_alive = false,
             });
@@ -660,6 +801,17 @@ pub const Listener = struct {
         var connection_options = self.options.connection;
         connection_options.native.disable_trickle = true;
         connection_options.trace = connection_options.trace or self.options.trace;
+        // Checked before the peer exists and before our answer is signed, since creating one puts certificate
+        // generation on the native workers every connected player shares.
+        const identity = conn.verifyRemoteIdentity(self.allocator, self.io, connection_options, .server, body) catch |err| {
+            const status = errorStatus(err);
+            self.trace("offer rejected ({s}); HTTP {d}", .{ @errorName(err), @backingInt(status) });
+            return self.refuse(failureReason(err), &request, response_state, "", .{
+                .status = status,
+                .keep_alive = false,
+            });
+        };
+
         const identity_token = if (connection_options.identity == null)
             try self.serverToken(connection_options.server_identity_key.?)
         else
@@ -669,17 +821,6 @@ pub const Listener = struct {
             .key = connection_options.server_identity_key.?,
             .token = owned,
             .domain = connection_options.server_identity_domain,
-        };
-
-        // Checked before the peer exists, since creating one puts certificate generation on the native workers
-        // every connected player shares.
-        const identity = conn.verifyRemoteIdentity(self.allocator, self.io, connection_options, .server, body) catch |err| {
-            const status = errorStatus(err);
-            self.trace("offer rejected ({s}); HTTP {d}", .{ @errorName(err), @backingInt(status) });
-            return respond(&request, response_state, "", .{
-                .status = status,
-                .keep_alive = false,
-            });
         };
 
         const connection = conn.Connection.create(
@@ -706,7 +847,7 @@ pub const Listener = struct {
         }, identity) catch |err| {
             const status = errorStatus(err);
             self.trace("offer rejected ({s}); HTTP {d}", .{ @errorName(err), @backingInt(status) });
-            return respond(&request, response_state, "", .{
+            return self.refuse(failureReason(err), &request, response_state, "", .{
                 .status = status,
                 .keep_alive = false,
             });
@@ -816,6 +957,7 @@ pub const Listener = struct {
             return error.ConnectionClosed;
         transferred = true;
         accept_reserved = false;
+        _ = self.accepted_count.fetchAdd(1, .monotonic);
         if (self.options.wakeup) |wakeup| wakeup.signal(self.io);
         self.trace("both data channels open; connection accepted", .{});
     }
@@ -826,27 +968,6 @@ test "identity verification failures produce HTTP 403" {
         try std.testing.expectEqual(std.http.Status.forbidden, Listener.errorStatus(failure));
     }
     try std.testing.expectEqual(std.http.Status.internal_server_error, Listener.errorStatus(error.OutOfMemory));
-}
-
-const mapped_prefix = advertise.mapped_prefix;
-
-// IPv6 hosts usually get a whole /64, so it counts as one, except IPv4-mapped addresses
-fn sameHost(a: std.Io.net.IpAddress, b: std.Io.net.IpAddress) bool {
-    return switch (a) {
-        .ip4 => |v4| b == .ip4 and std.mem.eql(u8, &v4.bytes, &b.ip4.bytes),
-        .ip6 => |v6| b == .ip6 and if (std.mem.startsWith(u8, &v6.bytes, &mapped_prefix))
-            std.mem.eql(u8, &v6.bytes, &b.ip6.bytes)
-        else
-            std.mem.eql(u8, v6.bytes[0..8], b.ip6.bytes[0..8]),
-    };
-}
-
-fn isLoopback(address: std.Io.net.IpAddress) bool {
-    return switch (address) {
-        .ip4 => |v4| v4.bytes[0] == 127,
-        .ip6 => |v6| (std.mem.allEqual(u8, v6.bytes[0..15], 0) and v6.bytes[15] == 1) or
-            (std.mem.startsWith(u8, &v6.bytes, &mapped_prefix) and v6.bytes[12] == 127),
-    };
 }
 
 const SdpSummary = struct {
@@ -1014,7 +1135,7 @@ test "HTTP capacity exhaustion returns 503 and releases reservations" {
 
     const held: std.Io.net.IpAddress = .{ .ip4 = .loopback(1) };
     for ([_]bool{ false, true }) |negotiation| {
-        try std.testing.expect(if (negotiation) listener.reserveNegotiation(held) else listener.reserveAccept());
+        try std.testing.expect(if (negotiation) listener.reserveNegotiation(held) == null else listener.reserveAccept());
         var reserved = true;
         defer if (reserved) {
             if (negotiation) listener.releaseNegotiation(held) else listener.releaseAccept();
@@ -1041,6 +1162,32 @@ test "HTTP capacity exhaustion returns 503 and releases reservations" {
         try std.testing.expectEqual(@as(usize, 0), accepts);
         try std.testing.expectEqual(@as(usize, 0), negotiations);
     }
+
+    const metrics = listener.metrics();
+    try std.testing.expectEqual(@as(u64, 2), metrics.joins);
+    try std.testing.expectEqual(@as(u64, 1), metrics.rejections.get(.accept_queue));
+    try std.testing.expectEqual(@as(u64, 1), metrics.rejections.get(.negotiations));
+    try std.testing.expectEqual(@as(u64, 0), metrics.accepted);
+    try std.testing.expectEqual(@as(usize, 0), metrics.pending_accepts);
+}
+
+test "join rates are kept per address before the shared budget" {
+    var listener: Listener = undefined;
+    listener.io = std.testing.io;
+    listener.accept_mutex = .init;
+    listener.join_rates = .{};
+    listener.options = .{ .maximum_joins_per_second_per_address = 1, .join_burst_per_address = 2 };
+    listener.joins = .{ .rate = 3 };
+    const flooding: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 1 }, .port = 1 } };
+    const other: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 2 }, .port = 1 } };
+    try std.testing.expectEqual(null, listener.takeJoin(flooding));
+    try std.testing.expectEqual(null, listener.takeJoin(flooding));
+    // The flooding address is refused on its own budget and leaves the shared one for others.
+    for (0..10) |_| try std.testing.expectEqual(Rejection.address_rate, listener.takeJoin(flooding).?);
+    try std.testing.expectEqual(null, listener.takeJoin(other));
+    try std.testing.expectEqual(Rejection.rate, listener.takeJoin(other).?);
+    // Loopback skips the per-address budget but not the shared one.
+    try std.testing.expectEqual(Rejection.rate, listener.takeJoin(.{ .ip4 = .loopback(1) }).?);
 }
 
 test "an error response written during a close keeps the cancelation for the worker" {
@@ -1090,13 +1237,15 @@ test "one address cannot hold every negotiation slot" {
     const second: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 1 }, .port = 2 } };
     const third: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 1 }, .port = 3 } };
     const other: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 2 }, .port = 1 } };
-    try std.testing.expect(listener.reserveNegotiation(first));
-    try std.testing.expect(listener.reserveNegotiation(second));
-    try std.testing.expect(!listener.reserveNegotiation(third));
-    try std.testing.expect(listener.reserveNegotiation(other));
+    try std.testing.expectEqual(null, listener.reserveNegotiation(first));
+    try std.testing.expectEqual(null, listener.reserveNegotiation(second));
+    try std.testing.expectEqual(Rejection.address_negotiations, listener.reserveNegotiation(third).?);
+    try std.testing.expectEqual(null, listener.reserveNegotiation(other));
     listener.releaseNegotiation(first);
-    try std.testing.expect(listener.reserveNegotiation(third));
-    try std.testing.expectEqual(@as(usize, 3), listener.active_negotiations);
+    try std.testing.expectEqual(null, listener.reserveNegotiation(third));
+    try std.testing.expectEqual(null, listener.reserveNegotiation(other));
+    try std.testing.expectEqual(Rejection.negotiations, listener.reserveNegotiation(other).?);
+    try std.testing.expectEqual(@as(usize, 4), listener.active_negotiations);
 }
 
 test "per-address limits group IPv6 by /64 and leave loopback alone" {
@@ -1104,20 +1253,16 @@ test "per-address limits group IPv6 by /64 and leave loopback alone" {
     const b = try std.Io.net.IpAddress.parseLiteral("[2001:db8:1:2:ffff::9]:2");
     const c = try std.Io.net.IpAddress.parseLiteral("[2001:db8:1:3::1]:1");
     const mapped_a = try std.Io.net.IpAddress.parseLiteral("[::ffff:10.0.0.1]:1");
-    const mapped_b = try std.Io.net.IpAddress.parseLiteral("[::ffff:10.0.0.2]:1");
-    try std.testing.expect(sameHost(a, b));
-    try std.testing.expect(!sameHost(a, c));
-    try std.testing.expect(!sameHost(mapped_a, mapped_b));
 
     var table: [4]std.Io.net.IpAddress = undefined;
     var len: usize = 0;
-    try std.testing.expect(Listener.hold(&table, &len, 1, a));
-    try std.testing.expect(!Listener.hold(&table, &len, 1, b));
-    try std.testing.expect(Listener.hold(&table, &len, 1, c));
+    try std.testing.expectEqual(.held, Listener.hold(&table, &len, 1, a));
+    try std.testing.expectEqual(.address, Listener.hold(&table, &len, 1, b));
+    try std.testing.expectEqual(.held, Listener.hold(&table, &len, 1, c));
     const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(1) };
-    try std.testing.expect(Listener.hold(&table, &len, 1, loopback));
-    try std.testing.expect(Listener.hold(&table, &len, 1, loopback));
-    try std.testing.expect(!Listener.hold(&table, &len, null, mapped_a));
+    try std.testing.expectEqual(.held, Listener.hold(&table, &len, 1, loopback));
+    try std.testing.expectEqual(.held, Listener.hold(&table, &len, 1, loopback));
+    try std.testing.expectEqual(.full, Listener.hold(&table, &len, null, mapped_a));
     Listener.drop(&table, &len, a);
-    try std.testing.expect(Listener.hold(&table, &len, 1, b));
+    try std.testing.expectEqual(.held, Listener.hold(&table, &len, 1, b));
 }
