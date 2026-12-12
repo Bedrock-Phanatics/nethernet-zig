@@ -658,6 +658,13 @@ test "reliable LAN signals are acknowledged every time and delivered once" {
     try std.testing.expectEqualStrings(Signal.candidate, (try server.poll(1000)).?.kind);
     try expectAcknowledgement(client, 5, 2);
 
+    // Once the window moves past a sequence, its retransmission is neither delivered nor acknowledged.
+    try client.write(.{ .reliable = .{ .recipient_id = 2, .nonce = 5, .sequence = 2 + reliable.window_size, .data = "Ping" } }, server.socket.address);
+    try std.testing.expectEqual(null, try server.poll(1000));
+    try expectAcknowledgement(client, 5, 2 + reliable.window_size);
+    try client.write(offer, server.socket.address);
+    try std.testing.expectEqual(null, try server.poll(1000));
+
     // Packets for another network and stray acknowledgements are dropped silently.
     try client.write(.{ .reliable = .{ .recipient_id = 3, .nonce = 5, .sequence = 4, .data = "Ping" } }, server.socket.address);
     try std.testing.expectEqual(null, try server.poll(1000));
