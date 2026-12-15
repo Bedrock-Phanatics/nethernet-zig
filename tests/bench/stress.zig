@@ -144,6 +144,7 @@ const State = struct {
     churn_due: bool = false,
     last_reliable_sent: u64 = 0,
     last_reliable_echo: u64 = 0,
+    last_rtt_ns: ?u64 = null,
 };
 
 const Metrics = struct {
@@ -177,6 +178,8 @@ const Histogram = struct {
     buckets: []u64,
     count: u64 = 0,
     max_ns: u64 = 0,
+    rtt_delta_ns: u64 = 0,
+    rtt_deltas: u64 = 0,
 
     fn init(allocator: std.mem.Allocator) !Histogram {
         const buckets = try allocator.alloc(u64, 2_000_001);
@@ -184,14 +187,19 @@ const Histogram = struct {
         return .{ .buckets = buckets };
     }
 
-    fn record(self: *Histogram, latency_ns: u64) void {
+    fn record(self: *Histogram, state: *State, latency_ns: u64) void {
+        if (state.last_rtt_ns) |last| {
+            self.rtt_delta_ns += @max(last, latency_ns) - @min(last, latency_ns);
+            self.rtt_deltas += 1;
+        }
+        state.last_rtt_ns = latency_ns;
         self.count += 1;
         self.max_ns = @max(self.max_ns, latency_ns);
         self.buckets[@min(latency_ns / std.time.ns_per_us, self.buckets.len - 1)] += 1;
     }
 
-    fn percentileUs(self: Histogram, percent: u64) u64 {
-        const target = (self.count * percent + 99) / 100;
+    fn percentileUs(self: Histogram, per_mille: u64) u64 {
+        const target = (self.count * per_mille + 999) / 1000;
         var accumulated: u64 = 0;
         for (self.buckets, 0..) |count, index| {
             accumulated += count;
@@ -450,10 +458,12 @@ pub fn main(init: std.process.Init) !void {
         .completed = metrics.completed,
         .messages_per_second = round(ratio(metrics.completed * std.time.ns_per_s, elapsed_ns)),
         .mib_per_second = round(ratio(metrics.bytes * std.time.ns_per_s, elapsed_ns) / (1024 * 1024)),
-        .latency_p50_us = histogram.percentileUs(50),
-        .latency_p95_us = histogram.percentileUs(95),
-        .latency_p99_us = histogram.percentileUs(99),
+        .latency_p50_us = histogram.percentileUs(500),
+        .latency_p95_us = histogram.percentileUs(950),
+        .latency_p99_us = histogram.percentileUs(990),
+        .latency_p99_9_us = histogram.percentileUs(999),
         .latency_max_us = histogram.max_ns / std.time.ns_per_us,
+        .mean_abs_rtt_delta_us = round(ratio(histogram.rtt_delta_ns, histogram.rtt_deltas) / std.time.ns_per_us),
         .cpu_percent = round(ratio(cpu_ns * 100, elapsed_ns)),
         .api_thread_cpu_percent = round(ratio(thread_cpu_ns * 100, elapsed_ns)),
         .cpu_ns_per_roundtrip = round(ratio(cpu_ns, metrics.completed)),
@@ -668,7 +678,7 @@ fn pumpClient(io: std.Io, run_started: std.Io.Timestamp, pair: *Pair, state: *St
             metrics.corruptions += 1;
 
         const completed_ns = run_started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
-        if (completed_ns >= pending.sent_ns) histogram.record(@intCast(completed_ns - pending.sent_ns));
+        if (completed_ns >= pending.sent_ns) histogram.record(state, @intCast(completed_ns - pending.sent_ns));
         metrics.completed += 1;
         metrics.bytes += @as(u64, pending.size) * 2;
         metrics.in_flight -= 1;
@@ -736,6 +746,7 @@ fn beginReconnect(
 ) bool {
     state.churn_due = false;
     state.completed_since_churn = 0;
+    state.last_rtt_ns = null;
     const replacement = createPair(allocator, io, index, config, pair.flags) catch {
         metrics.negotiation_failures += 1;
         metrics.failures += 1;
