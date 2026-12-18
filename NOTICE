@@ -5,3 +5,9 @@ Original source: https://github.com/Bedrock-Phanatics
 Founder, Lead Developer: Trix (TrixNEW)
 
 Licensed under the Apache License, Version 2.0.
+
+The native transport uses rtc-zig, copyright 2026 Trix (TrixNEW).
+https://github.com/TrixNEW/rtc-zig
+
+rtc-zig links Mbed TLS under the Apache License, Version 2.0.
+https://github.com/Mbed-TLS/mbedtls
