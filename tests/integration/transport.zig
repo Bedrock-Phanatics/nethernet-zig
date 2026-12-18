@@ -50,7 +50,7 @@ test "native peers negotiate and exchange both channel types" {
     }
 
     for ([_]framing.Reliability{ .reliable, .unreliable }) |reliability| {
-        try std.testing.expectError(error.Backpressure, a.send("12345678", reliability, buffer));
+        try std.testing.expectError(error.MessageTooLarge, a.send("12345678", reliability, buffer));
         try a.send("hello", reliability, buffer);
 
         var received = false;

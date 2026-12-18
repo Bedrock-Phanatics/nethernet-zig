@@ -102,7 +102,8 @@ connections. Set `allow_anonymous = true` to accept clients without an identity,
 default, and a connection whose next fragment would pass it fails with `error.ReassemblyBudgetExceeded`.
 
 Reliable fragments enter the send queue together. On `error.Backpressure` retry the
-whole message after the connection wakes. Unreliable sends are limited to one
+whole message after the connection wakes. A message that can never fit the
+configured send limit returns `error.MessageTooLarge`. Unreliable sends are limited to one
 NetherNet segment. Slow readers apply SCTP flow control through a bounded receive
 queue. The old spill settings and counters are retained for source compatibility.
 DTLS verifies the remote certificate against the SDP fingerprint.
@@ -122,7 +123,7 @@ Connections use dedicated UDP sockets by default. Workers share an RTC runtime
 and certificate across peers with compatible settings. Enable `enable_ice_udp_mux`
 to share one port and worker. Linux also supports opt-in `ice_udp_mux_shards`
 for a shared port across workers. Test NAT port reuse before enabling sharding.
-Configure UDP STUN and TURN servers in `ice_servers`. TCP and TLS relays are
+Configure UDP STUN and up to four usable UDP TURN servers in `ice_servers`. TCP and TLS relays are
 unsupported. Include a UDP alternative when using Microsoft relay lists.
 
 A server behind NAT only gathers its private addresses. A STUN server in `ice_servers` finds the public

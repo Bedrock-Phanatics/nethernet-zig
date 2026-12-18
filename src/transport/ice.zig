@@ -87,6 +87,7 @@ fn decode(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 fn resolve(io: std.Io, authority: []const u8, bind: Address) !Address {
+    const allow_v4 = bind == .ip4 or std.mem.allEqual(u8, &bind.ip6.bytes, 0);
     var host = authority;
     var port: u16 = 3478;
     if (std.mem.lastIndexOfScalar(u8, host, ':')) |i| {
@@ -98,7 +99,7 @@ fn resolve(io: std.Io, authority: []const u8, bind: Address) !Address {
     if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
     if (host.len == 0 or port == 0) return error.InvalidIceServer;
     if (Address.parse(host, port)) |addr| {
-        if (bind == .ip4 and addr == .ip6) return error.NoAddress;
+        if ((addr == .ip4 and !allow_v4) or (addr == .ip6 and bind == .ip4)) return error.NoAddress;
         return addr;
     } else |_| {}
     const name = std.Io.net.HostName.init(host) catch return error.InvalidIceServer;
@@ -109,8 +110,8 @@ fn resolve(io: std.Io, authority: []const u8, bind: Address) !Address {
     var v6: ?Address = null;
     while (results.getOne(io)) |result| switch (result) {
         .address => |a| {
-            if (a == .ip4) return a;
-            if (bind == .ip6) v6 = a;
+            if (a == .ip4 and allow_v4) return a;
+            if (a == .ip6 and bind == .ip6) v6 = a;
         },
         .canonical_name => {},
     } else |err| if (err == error.Canceled) return error.Canceled;
@@ -129,4 +130,9 @@ test "UDP ICE URLs preserve escaped credentials and reject unsupported-only tran
     try std.testing.expectEqualStrings("user:@", servers.turn[0].username);
     try std.testing.expectEqualStrings("p@ss", servers.turn[0].password);
     try std.testing.expectError(error.NoUsableIceServer, Servers.init(arena.allocator(), std.testing.io, &.{"turns:localhost"}, bind));
+    const v6: Address = .{ .ip6 = .loopback(0) };
+    try std.testing.expectError(error.NoUsableIceServer, Servers.init(arena.allocator(), std.testing.io, &.{"stun:127.0.0.1"}, v6));
+    const mixed = try Servers.init(arena.allocator(), std.testing.io, &.{ "stun:127.0.0.1", "stun:[::1]" }, v6);
+    try std.testing.expectEqual(1, mixed.stun.len);
+    try std.testing.expect(mixed.stun[0] == .ip6);
 }

@@ -6,8 +6,8 @@
     .dependencies = .{
         .rtc_local = .{ .path = "../rtc-zig", .lazy = true },
         .rtc = .{
-            .url = "git+https://github.com/TrixNEW/rtc-zig#51d42279dad55cd0dca595a40d9b1d012aec6a6f",
-            .hash = "rtc-0.3.0-0LgPxR-uCADdbl1s_4xa0Aqy9Aft_dmAv_kbLdJVJX2p",
+            .url = "git+https://github.com/TrixNEW/rtc-zig#d11d1aa0195613a0beffed76e4edb7d719820190",
+            .hash = "rtc-0.3.0-0LgPxSzQCAArVCGo_Tb36AV6eKDJfwJ_FzdqSZ61nDw_",
             .lazy = true,
         },
         .tracy = .{

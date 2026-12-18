@@ -112,13 +112,16 @@ test "signaling peer candidate uses the offered UDP host port" {
     ) == null);
 }
 
-/// Remote candidates may name only literal IP addresses.
+/// Only the UDP data component and literal IP addresses are usable.
 fn namesIpAddress(candidate: []const u8) bool {
     var body = std.mem.trim(u8, candidate, " \t\r\n");
     if (std.mem.startsWith(u8, body, "a=")) body = body[2..];
     if (std.mem.startsWith(u8, body, "candidate:")) body = body["candidate:".len..];
     var fields = std.mem.tokenizeAny(u8, body, " \t");
-    for (0..4) |_| _ = fields.next() orelse return false;
+    _ = fields.next() orelse return false;
+    if (!std.mem.eql(u8, fields.next() orelse return false, "1")) return false;
+    if (!std.ascii.eqlIgnoreCase(fields.next() orelse return false, "udp")) return false;
+    _ = fields.next() orelse return false;
     _ = std.Io.net.IpAddress.parse(fields.next() orelse return false, 0) catch return false;
     return true;
 }
@@ -570,6 +573,11 @@ pub const Connection = struct {
 
     pub fn unackedAmount(self: *Connection) usize {
         return self.peer.unackedAmount();
+    }
+
+    /// Pending send payload, counting bytes handed to SCTP only once.
+    pub fn outstandingAmount(self: *Connection) usize {
+        return self.peer.connection.bufferedAmount();
     }
 
     pub fn closeGracefully(self: *Connection) !void {
@@ -1438,6 +1446,7 @@ test "candidate before answer replays after the remote description" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const options: Options = .{
+        .native = .{ .queue_entries = 2 },
         .allow_anonymous = true,
         .negotiation_timeout_ms = 5000,
         .connection_timeout_ms = 5000,
@@ -1486,6 +1495,8 @@ test "candidate before answer replays after the remote description" {
         if (answer == null or candidate == null) try server.wait(server_token, true);
     }
 
+    const tcp: Signal = .{ .kind = Signal.candidate, .connection_id = 9, .network_id = "server", .data = "candidate:1 1 TCP 1 127.0.0.1 9 typ host tcptype active" };
+    try client.applySignal(tcp);
     try client.applySignal(.{
         .kind = Signal.candidate,
         .connection_id = 9,
@@ -1500,6 +1511,7 @@ test "candidate before answer replays after the remote description" {
         .data = answer.?,
     });
     try std.testing.expect(client.remote_description_set);
+    try client.applySignal(tcp);
     try std.testing.expectEqual(@as(usize, 0), client.pending_candidates.items.len);
     try std.testing.expectEqual(@as(usize, 0), client.pending_candidate_bytes);
 

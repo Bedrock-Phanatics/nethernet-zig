@@ -286,6 +286,9 @@ pub const Peer = struct {
     }
 
     pub fn setSctpTimers(value: SctpTimers) !void {
+        const max_rto = (rtc.SctpConfig{}).timing.rto_max_ms;
+        if (value.minimum_retransmit_timeout_ms > max_rto or value.initial_retransmit_timeout_ms > max_rto)
+            return error.InvalidConfiguration;
         while (!timer_mutex.tryLock()) std.atomic.spinLoopHint();
         defer timer_mutex.unlock();
         timer_settings = value;
@@ -344,7 +347,7 @@ pub const Peer = struct {
         errdefer allocator.destroy(self);
         const bytes = try allocLazy(allocator, if (builtin.is_test) options.queue_bytes else 64 * 1024);
         errdefer freeLazy(allocator, bytes);
-        const entries = try allocator.alloc(Queue.Entry, @min(options.queue_entries, 128));
+        const entries = try allocator.alloc(Queue.Entry, 128);
         errdefer allocator.free(entries);
         const worker = try runtime.Worker.acquire(io, bind, options);
         errdefer worker.release();
@@ -574,6 +577,7 @@ pub const Peer = struct {
     }
 
     pub fn remoteCandidate(self: *Peer, line: []const u8) !void {
+        if (line.len > 16384 or std.mem.indexOfScalar(u8, line, 0) != null) return error.MalformedSignal;
         try self.request(.{ .candidate = line });
     }
 
@@ -806,7 +810,6 @@ pub const Peer = struct {
         try framing.validateMessageSize(data.len, reliability, self.options.maximum_message_size, segment);
         if (data.len == 0) return;
         const count = (data.len - 1) / segment + 1;
-        if (data.len + count > self.options.maximum_buffered_send) return error.Backpressure;
         var prefixes: [framing.maximum_segments]u8 = undefined;
         var batch: [framing.maximum_segments]rtc.Connection.Parts = undefined;
         for (batch[0..count], 0..) |*part, i| {
@@ -820,6 +823,12 @@ pub const Peer = struct {
         };
     }
 };
+
+test "SCTP timer overrides respect the retransmission ceiling" {
+    try std.testing.expectError(error.InvalidConfiguration, Peer.setSctpTimers(.{ .minimum_retransmit_timeout_ms = 10001 }));
+    try std.testing.expectError(error.InvalidConfiguration, Peer.setSctpTimers(.{ .initial_retransmit_timeout_ms = 10001 }));
+}
+
 test "local fingerprint normalization preserves algorithms and other SDP text" {
     const sdp =
         "v=0\r\n" ++
