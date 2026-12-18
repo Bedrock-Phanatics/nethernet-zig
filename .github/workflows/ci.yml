@@ -37,7 +37,6 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
-      - run: sh tools/setup-native.sh
       - run: zig build -Doptimize=ReleaseSafe
       - run: zig build test-integration --summary all
       - run: zig build test-integration -Doptimize=ReleaseSafe
@@ -59,7 +58,6 @@ jobs:
           version: 0.17.0
           # Restored Windows caches can reference missing Zig runtime libraries.
           use-cache: false
-      - run: powershell -ExecutionPolicy Bypass -File tools/setup-native.ps1
       - run: zig build -Doptimize=ReleaseSafe
       - run: zig build test-integration -Doptimize=ReleaseSafe
       - run: zig build stress-smoke -Doptimize=ReleaseSafe

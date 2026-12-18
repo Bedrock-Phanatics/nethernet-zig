@@ -44,7 +44,7 @@ fn createPair(io: std.Io, id: u64) ![2]*Connection {
 
 const Sender = struct {
     connection: *Connection,
-    backpressured: u64 = 0,
+    backpressured: std.atomic.Value(u64) = .init(0),
 
     fn run(self: *Sender) !void {
         var payload: [message_size]u8 = undefined;
@@ -54,13 +54,13 @@ const Sender = struct {
             while (true) {
                 self.connection.send(&payload, .reliable) catch |err| switch (err) {
                     error.Backpressure => {
-                        self.backpressured += 1;
+                        _ = self.backpressured.fetchAdd(1, .monotonic);
                         try std.Io.sleep(self.connection.io, .fromMilliseconds(1), .awake);
                         continue;
                     },
                     else => return err,
                 };
-                // Sends skip the native lookup while their bound allows, so check it never lets the queue past the limit
+                // The channel limit includes messages waiting for the runtime.
                 try std.testing.expect(try self.connection.bufferedAmount() <= maximum_buffered_send);
                 break;
             }
@@ -97,7 +97,7 @@ test "a stalled reliable receiver throttles the sender and recovers without loss
     try std.testing.expect(stalled.receive_pauses > 0);
     try std.testing.expect(stalled.queue_high_water_entries <= 64);
     try std.testing.expect(stalled.queue_high_water_bytes <= 512 * 1024);
-    try std.testing.expect(sender.backpressured > 0);
+    try std.testing.expect(sender.backpressured.load(.monotonic) > 0);
 
     try receiveInOrder(server, message_count, 0);
     try sending.await(io);
@@ -184,7 +184,7 @@ test "a graceful remote close while reads are paused loses nothing" {
 
     try receiveInOrder(server, count, 0);
     try std.testing.expectError(error.ConnectionClosed, server.receive());
-    try std.testing.expect(server.callbackStats().spilled_messages > 0);
+    try std.testing.expectEqual(0, server.callbackStats().spilled_messages);
 }
 
 test "callbacks report arrivals and stop once cleared" {
@@ -228,13 +228,26 @@ test "a graceful close delivers everything sent before it" {
     const client, const server = pair;
     defer server.destroy();
 
+    var destroyed = false;
+    defer if (!destroyed) client.destroy();
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
     var payload: [8000]u8 = undefined;
     for (0..100) |sequence| {
         @memset(&payload, @truncate(sequence));
-        try client.send(&payload, .reliable);
+        while (true) {
+            const token = client.prepareWait();
+            client.send(&payload, .reliable) catch |err| {
+                if (err != error.Backpressure) return err;
+                if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+                try client.peer.wakeup.wait(io, token, .{ .deadline = .{ .raw = deadline, .clock = .awake } });
+                continue;
+            };
+            break;
+        }
     }
     try client.closeGracefully();
     client.destroy();
+    destroyed = true;
 
     for (0..100) |sequence| {
         const message = try receiveDeadline(server, std.Io.Clock.awake.now(io));

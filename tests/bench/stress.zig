@@ -6,15 +6,6 @@ const Connection = nethernet.Connection;
 const Reliability = nethernet.Reliability;
 const ns_per_ms = std.time.ns_per_ms;
 
-pub const std_options: std.Options = if (@import("runtime_options").signal_stack) .{} else .{ .signal_stack_size = null };
-
-// Zig links TSan statically, so it has to start before libstdc++ constructors take their first lock.
-extern fn __tsan_init() callconv(.c) void;
-const tsan_preinit = [1]*const fn () callconv(.c) void{&__tsan_init};
-comptime {
-    if (builtin.sanitize_thread) @export(&tsan_preinit, .{ .name = "nethernet_tsan_preinit", .section = ".preinit_array" });
-}
-
 const Config = struct {
     connections: usize = 100,
     duration_ms: u64 = 30_000,

@@ -17,7 +17,6 @@ pub const ChannelDiagnostics = native.ChannelDiagnostics;
 pub const SelectedIceAddresses = native.SelectedIceAddresses;
 
 pub const maximum_network_id_length = 4096;
-const maximum_local_signal_size = 64 * 1024;
 const maximum_pending_candidate_bytes = 64 * 1024;
 const maximum_pending_candidates = 32;
 
@@ -113,8 +112,7 @@ test "signaling peer candidate uses the offered UDP host port" {
     ) == null);
 }
 
-/// libdatachannel resolves a candidate that names a host on a detached thread of its own, so a peer could
-/// make us spawn lookups for any name it likes. Only IP literals are used, they're all vanilla sends anyway.
+/// Remote candidates may name only literal IP addresses.
 fn namesIpAddress(candidate: []const u8) bool {
     var body = std.mem.trim(u8, candidate, " \t\r\n");
     if (std.mem.startsWith(u8, body, "a=")) body = body[2..];
@@ -416,13 +414,10 @@ pub const Connection = struct {
     established: bool = false,
     remote_candidates: RemoteCandidates = .{},
     remote_candidate_count: std.atomic.Value(usize) = .init(0),
-    pending_candidates: std.ArrayList([:0]u8) = .empty,
+    pending_candidates: std.ArrayList([]u8) = .empty,
     pending_candidate_bytes: usize = 0,
     remote_description_set: bool = false,
 
-    packet_scratch: []u8,
-    negotiation_scratch: ?[]u8,
-    send_buffer: []u8,
     send_mutex: std.Io.Mutex = .init,
     assemblies: [2]Assembly = .{
         .{ .decoder = framing.Reassembler.init(&.{}, .reliable) },
@@ -483,20 +478,11 @@ pub const Connection = struct {
         const remote_id_copy = try allocator.dupe(u8, remote_id);
         errdefer allocator.free(remote_id_copy);
 
-        const packet_payload_size: usize = @min(options.maximum_message_size, framing.maximum_segment_payload);
-        const packet_buffer_size = packet_payload_size + 1;
-
-        const packet_scratch = try native.allocLazy(allocator, packet_buffer_size);
-        errdefer native.freeLazy(allocator, packet_scratch);
-
-        const negotiation_scratch = try native.allocLazy(allocator, @max(maximum_local_signal_size, packet_buffer_size));
-        errdefer native.freeLazy(allocator, negotiation_scratch);
-
-        const send_buffer = try native.allocLazy(allocator, packet_buffer_size);
-        errdefer native.freeLazy(allocator, send_buffer);
-
         var native_options = options.native;
         native_options.maximum_message_size = options.maximum_message_size;
+        native_options.connect_timeout_ms = options.connection_timeout_ms;
+        native_options.close_timeout_ms = options.graceful_shutdown_timeout_ms;
+        native_options.maximum_remote_candidates = @intCast(@min(options.maximum_remote_candidates, std.math.maxInt(u16)));
         native_options.trace = native_options.trace or options.trace;
 
         const peer = try native.Peer.create(allocator, io, native_options);
@@ -511,9 +497,6 @@ pub const Connection = struct {
             .remote_id = remote_id_copy,
             .local_id = local_id,
             .options = options,
-            .packet_scratch = packet_scratch,
-            .negotiation_scratch = negotiation_scratch,
-            .send_buffer = send_buffer,
             .started = std.Io.Clock.awake.now(io),
         };
 
@@ -552,9 +535,6 @@ pub const Connection = struct {
         if (self.owned_token) |token| self.allocator.free(token);
         if (self.signal_buffer) |buffer| self.allocator.free(buffer);
 
-        native.freeLazy(self.allocator, self.packet_scratch);
-        if (self.negotiation_scratch) |scratch| native.freeLazy(self.allocator, scratch);
-        native.freeLazy(self.allocator, self.send_buffer);
         self.allocator.free(self.remote_id);
         self.allocator.free(self.local_id);
         self.allocator.destroy(self);
@@ -573,20 +553,17 @@ pub const Connection = struct {
     }
 
     fn queueCandidate(self: *Connection, candidate: []const u8) !void {
-        if (candidate.len > 16384 or std.mem.indexOfScalar(u8, candidate, 0) != null)
-            return error.MalformedSignal;
         if (self.pending_candidates.items.len >= maximum_pending_candidates or
             candidate.len > maximum_pending_candidate_bytes - self.pending_candidate_bytes)
             return error.TooManyRemoteCandidates;
 
-        const copy = try self.allocator.dupeSentinel(u8, candidate, 0);
+        const copy = try self.allocator.dupe(u8, candidate);
         errdefer self.allocator.free(copy);
         try self.pending_candidates.append(self.allocator, copy);
         self.pending_candidate_bytes += candidate.len;
     }
 
-    /// Starts a graceful close without waiting, see `Peer.shutdown`. Wait for `unackedAmount` to reach
-    /// zero first, or the far end can miss what SCTP still held.
+    /// Requests SCTP shutdown after draining accepted sends. Keep the connection alive until closed.
     pub fn shutdown(self: *Connection) void {
         self.peer.shutdown();
     }
@@ -708,6 +685,8 @@ pub const Connection = struct {
         if (!is_candidate and self.remote_description_set) return;
 
         if (signal.data.len > native.maximum_signal_size) return error.MessageTooLarge;
+        if (is_candidate and (signal.data.len > 16384 or std.mem.indexOfScalar(u8, signal.data, 0) != null))
+            return error.MalformedSignal;
         if (is_candidate and !namesIpAddress(signal.data)) return;
 
         if (is_candidate) {
@@ -717,13 +696,13 @@ pub const Connection = struct {
         }
         self.remote_candidate_count.store(self.remote_candidates.count, .release);
 
-        if (is_candidate and !self.remote_description_set)
-            return self.queueCandidate(signal.data);
+        if (is_candidate) {
+            if (!self.remote_description_set) return self.queueCandidate(signal.data);
+            return self.peer.remoteCandidate(signal.data);
+        }
 
         const terminated = try self.allocator.dupeSentinel(u8, signal.data, 0);
         defer self.allocator.free(terminated);
-
-        if (is_candidate) return self.peer.remoteCandidate(terminated);
 
         if (self.options.trace) native.traceSdp("remote signed", signal.data);
 
@@ -802,16 +781,9 @@ pub const Connection = struct {
             self.signal_buffer = null;
         }
 
-        // Gathering is done once this is released, so no larger local signal can follow.
-        const scratch = if (self.negotiation_scratch) |negotiation| blk: {
-            if (!self.established or self.peer.needsNegotiationBuffer()) break :blk negotiation;
-            native.freeLazy(self.allocator, negotiation);
-            self.negotiation_scratch = null;
-            break :blk self.packet_scratch;
-        } else self.packet_scratch;
         // A fragment that doesn't finish its message is no reason to stop, the rest may already be queued
         while (true) {
-            const polled = self.peer.pollRestricted(scratch, signals_only) catch |err| {
+            const polled = self.peer.pollBorrowed(signals_only) catch |err| {
                 if (err == error.ConnectionClosed and !self.established and self.peer.iceUnreachable())
                     return error.IceConnectFailed;
                 return err;
@@ -822,7 +794,7 @@ pub const Connection = struct {
                         assembly.buffer.capacity > framing.maximum_segment_payload)
                         assembly.clear(self.allocator);
                 }
-                if (self.established and self.negotiation_scratch == null and
+                if (!signals_only and self.established and
                     self.assemblies[0].started == null and self.assemblies[1].started == null)
                     self.idle_sequence = self.peer.idle_sequence;
                 return null;
@@ -980,7 +952,7 @@ pub const Connection = struct {
         self.send_mutex.lockUncancelable(self.io);
         defer self.send_mutex.unlock(self.io);
 
-        try self.peer.send(data, reliability, self.send_buffer);
+        try self.peer.send(data, reliability, &.{});
 
         if (data.len != 0) self.sent_messages +|= 1;
         self.sent_bytes +|= data.len;
@@ -1244,7 +1216,7 @@ test "one poll assembles every fragment already queued" {
     try std.testing.expectEqualStrings("abc", event.message.data);
 }
 
-test "buffers follow message limit and negotiation scratch is released" {
+test "signaling scratch is allocated on demand and released after gathering" {
     const connection = try Connection.create(
         std.testing.allocator,
         std.testing.io,
@@ -1255,14 +1227,16 @@ test "buffers follow message limit and negotiation scratch is released" {
     );
     defer connection.destroy();
 
-    try std.testing.expectEqual(@as(usize, 1025), connection.packet_scratch.len);
-    try std.testing.expectEqual(@as(usize, 1025), connection.send_buffer.len);
-    try std.testing.expect(connection.negotiation_scratch != null);
+    try std.testing.expectEqual(0, connection.peer.signal_scratch.len);
+    try connection.peer.queue.push(2, "candidate:local");
+    const event = (try connection.poll()).?;
+    try std.testing.expectEqualStrings("candidate:local", event.signal.data);
+    try std.testing.expectEqual(event.signal.data.len, connection.peer.signal_scratch.len);
 
     connection.established = true;
     connection.peer.gathered = true;
     try std.testing.expect((try connection.poll()) == null);
-    try std.testing.expect(connection.negotiation_scratch == null);
+    try std.testing.expectEqual(0, connection.peer.signal_scratch.len);
 }
 
 test "completed reassembly releases large buffers and reuses small ones" {

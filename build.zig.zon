@@ -4,6 +4,12 @@
     .fingerprint = 0x8b6cc58fa8d39a76,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .rtc_local = .{ .path = "../rtc-zig", .lazy = true },
+        .rtc = .{
+            .url = "git+https://github.com/TrixNEW/rtc-zig#40c2e7df1785e35454d902feb142be0c63caea1b",
+            .hash = "rtc-0.3.0-0LgPxYeiCABTaM0FOkSxYkP95nmzcYEv78oWR1bK9b8P",
+            .lazy = true,
+        },
         .tracy = .{
             .url = "https://github.com/wolfpld/tracy/archive/refs/tags/v0.13.0.tar.gz",
             .hash = "N-V-__8AAHW7KwHH_eNEviRWLkRfsxpWFrdOYM9f8VeCin4q",

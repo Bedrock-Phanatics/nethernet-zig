@@ -3,7 +3,6 @@ set -eu
 cd "$(dirname "$0")"
 go build -o ../../zig-out/bin/interop .
 cd ../..
-export LD_LIBRARY_PATH="$(pwd)/.deps/native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 zig-out/bin/server &
 server=$!

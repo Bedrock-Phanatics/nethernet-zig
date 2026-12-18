@@ -1,28 +1,27 @@
 #!/usr/bin/env bash
-# usage: tools/bench-matrix.sh <out> <repetitions> <native prefix>...
+# usage: tools/bench-matrix.sh <out> <repetitions> <named stress binary>...
 set -eu
 cd "$(dirname "$0")/.."
 out=$1
 reps=$2
 shift 2
-prefixes=("$@")
+binaries=("$@")
 mkdir -p "$out"
-zig build stress-install -Doptimize=ReleaseFast
-for prefix in "${prefixes[@]}"; do : > "$out/$(basename "$prefix").jsonl"; done
+for binary in "${binaries[@]}"; do : > "$out/$(basename "$binary").jsonl"; done
 
 run() {
     tag=$1
     shift
     for rep in $(seq 1 "$reps"); do
-        for prefix in "${prefixes[@]}"; do
-            line=$(LD_LIBRARY_PATH="$prefix/lib" zig-out/bin/transport-stress "$@" 2>&1 | grep '^{' | tail -1 || true)
+        for binary in "${binaries[@]}"; do
+            line=$("$binary" "$@" 2>&1 | grep '^{' | tail -1 || true)
             [ -n "$line" ] || line='{"error":true}'
-            echo "{\"tag\":\"$tag\",\"rep\":$rep,\"r\":$line}" >> "$out/$(basename "$prefix").jsonl"
+            echo "{\"tag\":\"$tag\",\"rep\":$rep,\"r\":$line}" >> "$out/$(basename "$binary").jsonl"
         done
     done
 }
 
-for n in 1 10 100 500 1000; do run "game-$n" --connections $n --duration-ms 8000 --timeout-ms 20000; done
+for n in 1 10 100 250 500 1000; do run "game-$n" --connections $n --duration-ms 8000 --timeout-ms 20000; done
 for n in 100 1000; do run "idle-$n" --connections $n --duration-ms 8000 --idle --timeout-ms 20000; done
 for n in 1 10 100; do
     run "bulk-$n" --connections $n --duration-ms 8000 --rate 0 --profile fixed --payload-size 8192 --reliability reliable --timeout-ms 20000

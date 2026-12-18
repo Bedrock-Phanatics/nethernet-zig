@@ -59,6 +59,12 @@ test "native peers negotiate and exchange both channel types" {
                 return error.Timeout;
             }
 
+            if (b.poll(buffer[0..1])) |event| {
+                try std.testing.expect(event == null);
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+                continue;
+            } else |err| try std.testing.expectEqual(error.NoSpaceLeft, err);
+            try std.testing.expect(b.hasPending(false));
             if (try b.poll(buffer)) |event| switch (event) {
                 .reliable_fragment, .unreliable_fragment => |fragment| {
                     try std.testing.expectEqualSlices(
@@ -109,14 +115,14 @@ test "connections verify identities, reassemble large messages, and reconnect" {
 
     for (payload, 0..) |*byte, index| byte.* = @truncate(index);
 
-    for (0..2) |_| {
+    for ([_]bool{ true, false }) |interleaving| {
         const client = try Connection.create(
             allocator,
             io,
             .client,
             7,
             "server",
-            .{ .native = .{ .disable_trickle = true } },
+            .{ .native = .{ .disable_trickle = true, .interleaving = interleaving } },
         );
         defer client.destroy();
 
@@ -127,7 +133,7 @@ test "connections verify identities, reassemble large messages, and reconnect" {
             7,
             "client",
             .{
-                .native = .{ .disable_trickle = true },
+                .native = .{ .disable_trickle = true, .interleaving = interleaving },
                 .allow_anonymous = true,
             },
         );
@@ -333,8 +339,8 @@ test "the local description matches current vanilla WebRTC configuration" {
 
     try peer.offer();
 
-    try std.testing.expect(peer.channels[0] >= 0);
-    try std.testing.expect(peer.channels[1] >= 0);
+    try std.testing.expect(peer.channels[0] != null);
+    try std.testing.expect(peer.channels[1] != null);
 
     const started = std.Io.Clock.awake.now(io);
     const sdp = while (true) {
@@ -473,12 +479,15 @@ test "exhausted UDP port range does not emit a non-trickle offer" {
     defer blocker.close(io);
 
     const port = blocker.address.getPort();
-    const peer = try Peer.create(allocator, io, .{
+    const peer = Peer.create(allocator, io, .{
         .bind_address = "127.0.0.1",
         .port_range_begin = port,
         .port_range_end = port,
         .disable_trickle = true,
-    });
+    }) catch |err| {
+        try std.testing.expectEqual(error.AddressInUse, err);
+        return;
+    };
     defer peer.destroy();
     peer.offer() catch |err| {
         try std.testing.expectEqual(error.WebRtcFailure, err);
